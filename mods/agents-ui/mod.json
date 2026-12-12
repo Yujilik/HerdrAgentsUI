@@ -1,0 +1,9 @@
+{
+  "place": "none",
+  "title": "HerdrAgentsUI",
+  "overlay": { "width": 320, "height": 540 },
+  "palette": [
+    { "title": "Chat: new chat or terminal…", "command": "mod.open", "args": { "name": "agents-ui" }, "words": "agents ui chat new agent claude codex opencode omp model provider tab" },
+    { "title": "Chat: switch this agent between Chat UI and its terminal", "command": "agents-ui.toggle", "words": "agents ui chat terminal tui toggle agent" }
+  ]
+}

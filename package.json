@@ -1,0 +1,9 @@
+{
+  "name": "herdr-agents-ui",
+  "private": true,
+  "description": "Coding agents in the Herdr desktop app as chat windows instead of their terminal UIs.",
+  "type": "module",
+  "scripts": {
+    "test": "node --import ./tests/setup.mjs --test tests/*.test.mjs"
+  }
+}

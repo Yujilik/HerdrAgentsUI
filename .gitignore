@@ -1,0 +1,3 @@
+# Herdr writes its API declarations into every mod on start; they are its files, not ours.
+mods/*/gpui-kit.d.ts
+mods/*/jsconfig.json
