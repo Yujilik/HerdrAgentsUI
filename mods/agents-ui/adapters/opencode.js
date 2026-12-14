@@ -11,11 +11,38 @@ const DB = (home) => `${home}/.local/share/opencode/opencode.db`;
 const q = (s) => `'${String(s).replace(/'/g, "''")}'`;
 const json = (t) => { try { return JSON.parse(t); } catch { return null; } };
 
+// Read-only queries, as JSON rows: with the sqlite3 program, else Node's own
+// SQLite (22.13 and newer), which OpenCode installed through npm brings along.
+const NODE_SQL = `const { DatabaseSync } = require("node:sqlite");
+const db = new DatabaseSync(process.argv[1], { readOnly: true });
+process.stdout.write(JSON.stringify(db.prepare(process.argv[2]).all()));`;
+const SQL = `
+db=$1; query=$2
+if command -v sqlite3 >/dev/null 2>&1; then exec sqlite3 -json "file:$db?mode=ro" "$query"; fi
+if command -v node >/dev/null 2>&1; then exec node --no-warnings -e "$3" "$db" "$query"; fi
+echo "Reading OpenCode's sessions needs sqlite3 or Node.js 22.13+" >&2; exit 127`;
+
 async function sql(io, query) {
-  const r = await io.exec("sqlite3", ["-json", `file:${DB(io.home)}?mode=ro`, query], { timeout: 15000 });
-  if (r.code !== 0) throw new Error(r.stderr.trim() || "sqlite3 failed");
+  const r = await io.exec("sh", ["-c", SQL, "sh", DB(io.home), query, NODE_SQL], { timeout: 15000 });
+  if (r.code !== 0) {
+    const err = r.stderr.trim();
+    throw new Error(/node:sqlite|ERR_UNKNOWN_BUILTIN_MODULE/.test(err) ? "Reading OpenCode's sessions needs sqlite3 or Node.js 22.13+" : err.split("\n")[0] || "Couldn't read OpenCode's sessions");
+  }
   return r.stdout.trim() ? JSON.parse(r.stdout) : [];
 }
+
+// OpenCode keeps a folder as it was given (C:/Users/... on Windows, where
+// Herdr says C:\Users\...): its spellings, for `directory in (...)`.
+export function folderSpellings(cwd) {
+  if (!/^[A-Za-z]:/.test(cwd)) return [cwd];
+  const out = new Set();
+  for (const p of [cwd, cwd.replace(/\\/g, "/"), cwd.replace(/\//g, "\\")]) {
+    out.add(p[0].toUpperCase() + p.slice(1));
+    out.add(p[0].toLowerCase() + p.slice(1));
+  }
+  return [...out];
+}
+const inFolder = (cwd) => `directory in (${folderSpellings(String(cwd)).map(q).join(", ")})`;
 
 // `opencode -s <id>` / `--session <id>` names its session.
 export function sessionArg(argv) {
@@ -85,7 +112,7 @@ export const opencode = {
   // this folder since the terminal started (a fresh TUI has none until you write).
   async sessions({ cwd }, io) {
     if (!cwd) return [];
-    const rows = await sql(io, `select id, title, time_updated from session_v2 where directory=${q(cwd)} and parent_id is null and time_archived is null order by time_updated desc limit 40`);
+    const rows = await sql(io, `select id, title, time_updated from session_v2 where ${inFolder(cwd)} and parent_id is null and time_archived is null order by time_updated desc limit 40`);
     return rows.map((r) => ({ id: r.id, title: r.title || "Untitled", at: Number(r.time_updated) || 0 }));
   },
   // Its /sessions takes no id: chat.js picks from its dialog.
@@ -95,14 +122,14 @@ export const opencode = {
     // Its terminal's title names the session it shows: "OC | <title>".
     const shown = /^OC \| (.+?)…?$/.exec(title ?? "")?.[1];
     if (shown) {
-      const rows = await sql(io, `select id from session_v2 where directory=${q(cwd)} and parent_id is null and time_archived is null
+      const rows = await sql(io, `select id from session_v2 where ${inFolder(cwd)} and parent_id is null and time_archived is null
         and substr(title, 1, ${[...shown].length}) = ${q(shown)} order by time_updated desc limit 1`);
       if (rows[0]?.id) return { key: rows[0].id, sessionId: rows[0].id };
     }
     const named = sessionArg(argv);
     if (named) return { key: named, sessionId: named };
     const since = Math.max(0, (created ?? 0) - 5000);
-    const rows = await sql(io, `select id from session_v2 where directory=${q(cwd)} and parent_id is null and time_archived is null
+    const rows = await sql(io, `select id from session_v2 where ${inFolder(cwd)} and parent_id is null and time_archived is null
       and max(coalesce(time_viewed,0), time_updated) >= ${since} order by max(coalesce(time_viewed,0), time_updated) desc limit 1`);
     return rows[0]?.id ? { key: rows[0].id, sessionId: rows[0].id } : null;
   },

@@ -2,7 +2,8 @@
 // terminal is running, send it text and keys. Everything goes through
 // Herdr's exec/hc, so `on` (a space's machine) makes it work remotely too.
 
-import { exec, hc } from "herdr";
+import { hc } from "herdr";
+import { exec } from "./sys.js";
 
 // Reads complete lines appended to `file` since byte `offset`, at most `max`
 // bytes per call, keeping only lines matching `filter` (an awk regex).
@@ -10,7 +11,7 @@ import { exec, hc } from "herdr";
 // long session opens fast. Returns { lines, offset, size, skipped }.
 //
 // Plain sh + awk in the C locale (lengths in bytes), so no Python or Node is
-// needed on the machine the agent runs on.
+// needed on the machine the agent runs on (on Windows, Git's bash: see sys.js).
 // $6 = 1 drops the first line read (we landed in the middle of one).
 const READ = `
 f=$1; off=$2; max=$3; initial=$4; re=$5; skip=$6

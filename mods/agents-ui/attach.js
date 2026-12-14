@@ -2,7 +2,8 @@
 // (it reads only under the app's folder), and the files of a folder for the
 // @file menu.
 
-import { appHome, exec } from "herdr";
+import { appHome } from "herdr";
+import { exec, isWindows } from "./sys.js";
 import * as fs from "fs/promises";
 import { IMAGE, hashOf } from "./core/files.js";
 
@@ -10,7 +11,8 @@ const DIR = "data/agents-ui";
 const abs = (rel) => `${appHome()}/${rel}`;
 
 // The clipboard's image as a PNG file: macOS through AppleScript, Linux
-// through wl-paste or xclip. Its path, or null when it holds no image.
+// through wl-paste or xclip, Windows through PowerShell. Its path, or null
+// when it holds no image.
 const PASTE = `f="$1"
 if command -v osascript >/dev/null 2>&1; then
   osascript -e "set f to open for access POSIX file \\"$f\\" with write permission" -e 'write (the clipboard as «class PNGf») to f' -e 'close access f' >/dev/null 2>&1
@@ -22,10 +24,22 @@ fi
 [ -s "$f" ] && exit 0
 rm -f "$f"; exit 1`;
 
+// Windows: the clipboard's bitmap, saved as PNG to $env:AGENTS_UI_FILE.
+const PASTE_WINDOWS = `Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+$i = [System.Windows.Forms.Clipboard]::GetImage()
+if ($i) { $i.Save($env:AGENTS_UI_FILE, [System.Drawing.Imaging.ImageFormat]::Png); exit 0 }
+exit 1`;
+
 export async function pasteImage() {
   await fs.mkdir(abs(`${DIR}/attach`), { recursive: true });
   const stamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\..*/, "").replace("T", "-");
   const file = abs(`${DIR}/attach/pasted-${stamp}-${Math.random().toString(36).slice(2, 6)}.png`);
+  if (isWindows()) {
+    // -STA: the clipboard needs a single-threaded apartment.
+    const ps = `$env:AGENTS_UI_FILE = '${file.replace(/'/g, "''")}'\n${PASTE_WINDOWS}`;
+    const r = await exec("powershell", ["-NoProfile", "-NonInteractive", "-STA", "-Command", ps], { timeout: 15000 }).catch(() => null);
+    return r?.code === 0 ? file : null;
+  }
   const r = await exec("sh", ["-c", PASTE, "sh", file], { timeout: 10000 });
   return r.code === 0 ? file : null;
 }
@@ -44,8 +58,13 @@ export async function thumbOf(path) {
   const ext = (/\.[a-z0-9]+$/i.exec(path)?.[0] ?? ".png").toLowerCase();
   const rel = `${DIR}/thumbs/${hashOf(path)}${ext}`;
   await fs.mkdir(abs(`${DIR}/thumbs`), { recursive: true });
-  const r = await exec("cp", [path, abs(rel)]);
-  const out = r.code === 0 ? rel : null;
+  let out = null;
+  // Herdr may not let a mod read a file outside home (a screenshot in /var/folders):
+  // cp can. Windows has no cp outside Git's bash; there home holds what's pasted.
+  try {
+    if (isWindows()) { await fs.writeFile(abs(rel), await fs.readFile(path)); out = rel; }
+    else if ((await exec("cp", [path, abs(rel)])).code === 0) out = rel;
+  } catch {}
   thumbs.set(path, out);
   return out;
 }

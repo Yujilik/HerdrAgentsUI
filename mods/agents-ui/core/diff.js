@@ -128,4 +128,4 @@ export function editsOf(name, input) {
   return null;
 }
 
-export const fileName = (p) => String(p ?? "").split("/").filter(Boolean).pop() ?? String(p ?? "");
+export const fileName = (p) => String(p ?? "").split(/[\\/]/).filter(Boolean).pop() ?? String(p ?? "");

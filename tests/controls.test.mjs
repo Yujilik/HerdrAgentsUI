@@ -190,3 +190,12 @@ test("codex permissions from a turn's settings, goals from the screen", async ()
   assert.equal(parseFooter("omp", " pi > [high] Opus 5.5 > Plan > [T] …/x > (sub) >-2%---:|---1M-").mode, "plan");
   assert.equal(parseFooter("omp", " pi > [high] Opus 5.5 > [T] …/x > (sub) >-2%---:|---1M-").mode, "default");
 });
+
+test("send now and stop keys, as measured against each CLI", async () => {
+  const { SEND_NOW, stopKeys } = await import("../mods/agents-ui/core/controls.js");
+  assert.deepEqual(stopKeys("opencode"), ["esc", "esc"]); // one Esc only arms it
+  assert.deepEqual(stopKeys("claude"), ["esc"]);
+  assert.equal(SEND_NOW.codex, undefined); // Codex takes a mid-turn message at once
+  assert.deepEqual(SEND_NOW.omp.then, ["enter"]); // omp puts it back in the input box
+  assert.deepEqual(SEND_NOW.claude.then, []);
+});

@@ -4,7 +4,7 @@
 const by = (rows) => [...rows.values()].sort((a, b) => b.at - a.at);
 const short = (t) => String(t ?? "").replace(/\s+/g, " ").trim().slice(0, 120);
 // A prompt as a title: without image stand-ins and attached files' paths.
-const titled = (t) => short(String(t ?? "").replace(/\[Image #\d+\]/g, " ").replace(/(^|\s)"?\/[^\s"]+\/[^\s"]+"?/g, " "));
+const titled = (t) => short(String(t ?? "").replace(/\[Image #\d+\]/g, " ").replace(/(^|\s)"?(?:\/[^\s"]+\/|[A-Za-z]:[\\/][^\s"]+[\\/])[^\s"]+"?/g, " "));
 
 // Claude Code: ~/.claude/history.jsonl, one line per prompt typed:
 // { display, timestamp, project, sessionId }. The title is the first prompt

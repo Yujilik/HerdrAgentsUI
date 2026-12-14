@@ -293,6 +293,21 @@ Example (shape from the docs, trimmed):
 `custom tool_execution_start` gives an early "running" signal before the `toolResult` arrives.
 
 ---
+## 4b. Messages sent while the agent works, and "Send now"
+
+Measured on Windows, December 2026 (Claude Code 2.1.346, Codex 0.177.4, OpenCode, omp 19.6.1), by pasting a second message while the agent wrote a long answer, then pressing its stop key:
+
+| Agent | A message sent mid-turn | What stopping the turn does to it | Stop keys |
+|---|---|---|---|
+| Claude Code | Queued ("ctrl+enter to send now"). Logged only as `queue-operation`; the `queued_command` attachment comes when it is delivered. | Sent at once. | Esc |
+| Codex | Taken at once (a steer): the turn stops and the message is answered. | No queue, so no "Send now". | Esc |
+| OpenCode | Queued (`session_inbox`). | Sent at once. One Esc only arms the interrupt. | Esc, Esc |
+| omp | Held under "Steering". Written to the session only when delivered. | Put back in the input box; Enter sends it. | Esc, then Enter |
+
+`core/controls.js` (`SEND_NOW`, `stopKeys`) holds this table.
+
+**omp on Windows:** omp names its breadcrumb (`terminal-sessions/<id>`) after the tty, or after `ZELLIJ_PANE_ID`, `TMUX_PANE`, `CMUX_SURFACE_ID`, `KITTY_WINDOW_ID`, `WEZTERM_PANE`, `TERM_SESSION_ID` or `WT_SESSION`. A Herdr terminal on Windows has none of them, so there is no breadcrumb. The session file is `~/.omp/agent/sessions/<folder relative to home, "/" as "-">/<time>_<id>.jsonl`, made at the first message, with the real `cwd` in its line 2 (`type: session`). The adapter then takes the newest one written since the terminal started whose `cwd` matches.
+
 ## 5. Approval / permission prompts
 
 | agent | what the TUI shows | in transcript? |

@@ -3,6 +3,17 @@
 // [...] } (named keys), { type: text } (typed key by key, for a dialog's
 // search box) or { wait: ms }. Pure, so the tests run it under Node.
 
+// The keys that stop an agent's turn. OpenCode wants Esc twice (the first
+// only arms it); the rest stop on one.
+export const stopKeys = (kind) => (kind === "opencode" ? ["esc", "esc"] : ["esc"]);
+
+// "Send now" for a message typed while the agent works, which it would only
+// read at its next step. Stopping the turn sends it: Claude Code and OpenCode
+// then send what they queued themselves, omp puts it back in its input box,
+// where Enter sends it. Codex has none: it takes such a message at once.
+// (Measured against each CLI; see docs/agent-formats.md.)
+export const SEND_NOW = { claude: { then: [] }, opencode: { then: [] }, omp: { then: ["enter"] } };
+
 // The switches the composer offers next to the model, by agent.
 export const TOGGLES = {
   claude: [

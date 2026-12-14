@@ -11,6 +11,8 @@ const tag = (text, name) => {
   const m = new RegExp(`<${name}>([\\s\\S]*?)</${name}>`).exec(text);
   return m ? m[1].trim() : null;
 };
+// A value as it reads inside a JSON string (C:\\Users on Windows), for grep -F over JSONL.
+const jsonText = (s) => JSON.stringify(String(s ?? "")).slice(1, -1);
 const stripReminders = (t) => t.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, "").trim();
 
 function resultText(content) {
@@ -51,8 +53,9 @@ const isPrompt = (d) => {
 export const claude = {
   id: "claude",
   name: "Claude Code",
-  // Lines worth decoding; everything else in the file is bookkeeping.
-  filter: '"type":"(user|assistant|system|ai-title)"',
+  // Lines worth decoding; everything else in the file is bookkeeping. A
+  // message typed while Claude works is an attachment, a queued_command.
+  filter: '"type":"(user|assistant|system|ai-title|queued_command)"',
 
   matches(app, programKey) {
     return app === "claude-code" || programKey === "claude";
@@ -64,7 +67,7 @@ export const claude = {
     if (!cwd) return [];
     const dir = `${io.home}/.claude/projects/${cwd.replace(/[^a-zA-Z0-9]/g, "-")}`;
     const [r, ls] = await Promise.all([
-      io.exec("sh", ["-c", 'tail -n 6000 "$HOME/.claude/history.jsonl" 2>/dev/null | grep -F "\\"project\\":\\"$1\\""', "sh", cwd], { timeout: 15000 }),
+      io.exec("sh", ["-c", 'tail -n 6000 "$HOME/.claude/history.jsonl" 2>/dev/null | grep -F "\\"project\\":\\"$1\\""', "sh", jsonText(cwd)], { timeout: 15000 }),
       io.exec("sh", ["-c", 'ls "$1" 2>/dev/null', "sh", dir], { timeout: 15000 }),
     ]);
     const have = new Set(ls.stdout.split("\n").map((f) => f.replace(/\.jsonl$/, "")));
@@ -115,6 +118,13 @@ export const claude = {
     const ts = d.timestamp ? Date.parse(d.timestamp) : undefined;
 
     if (d.type === "ai-title") { if (d.aiTitle) model.title = d.aiTitle; return; }
+
+    // Sent while it was working: Claude reads it at its next step.
+    if (d.type === "attachment") {
+      const a = d.attachment;
+      if (a?.type === "queued_command" && typeof a.prompt === "string") userString(model, a.commandMode === "bash" ? `<bash-input>${a.prompt}</bash-input>` : a.prompt, ts);
+      return;
+    }
 
     if (d.type === "system") {
       if (d.subtype === "compact_boundary") model.note("Conversation compacted", { ts, tone: "meta" });

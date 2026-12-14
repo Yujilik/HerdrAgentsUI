@@ -8,12 +8,13 @@ It reads the transcript each agent already writes and shows it as messages. What
 
 - **macOS:** supported.
 - **Linux:** supported, using the same installer. Pasting images into the chat needs `wl-paste` (Wayland) or `xclip` (X11).
-- **Windows:** not supported yet. The mod runs its file reads and lookups through `sh` and Unix tools, and on Windows Herdr's app folder stays a Windows path even when it uses WSL, so the mod needs a Windows port before an installer would help.
+- **Windows:** supported natively (no WSL), with its own installer, `install.ps1`. The agents run as ordinary Windows programs. The mod's small helper scripts run in the bash that comes with [Git for Windows](https://git-scm.com), so Git must be installed (Claude Code on Windows needs it anyway). Pasting images uses PowerShell. Herdr set to use WSL isn't supported.
 
 ## Requirements
 
 - Herdr desktop app (open while installing)
-- `python3` for the installer
+- `python3` for the installer on macOS and Linux
+- On Windows: [Git for Windows](https://git-scm.com) (its bash runs the mod's helpers)
 - `sqlite3` for OpenCode
 - Node.js, only to run the tests
 
@@ -30,6 +31,14 @@ Or ask your coding agent:
 > Install HerdrAgentsUI by following https://github.com/Yujilik/HerdrAgentsUI/blob/main/INSTALL.md
 
 To update, run `git -C ~/HerdrAgentsUI pull && ~/HerdrAgentsUI/install.sh`. To uninstall, run `~/HerdrAgentsUI/install.sh --remove`.
+
+On Windows, with Herdr open, run this in PowerShell:
+
+```powershell
+git clone https://github.com/Yujilik/HerdrAgentsUI $HOME\HerdrAgentsUI; & $HOME\HerdrAgentsUI\install.ps1
+```
+
+If scripts are blocked, run `powershell -ExecutionPolicy Bypass -File $HOME\HerdrAgentsUI\install.ps1` instead. `install.ps1` takes the same `--link`, `--refresh` and `--remove` options. Running `install.sh` from Git Bash also works, because it hands over to `install.ps1`. `--link` uses a directory junction, so it doesn't need admin rights.
 
 ## Use
 

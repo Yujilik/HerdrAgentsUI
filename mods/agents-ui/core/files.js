@@ -21,7 +21,7 @@ export function splitAttachments(text, isAttachment) {
   while (lines.length) {
     const raw = lines.at(-1).trim();
     const p = /^"(.*)"$/.test(raw) ? raw.slice(1, -1).replace(/\\"/g, '"') : raw;
-    if (!p.startsWith("/") || !isAttachment(p)) break;
+    if (!/^(\/|[A-Za-z]:[\\/])/.test(p) || !isAttachment(p)) break;
     files.unshift(p);
     lines.pop();
   }
@@ -45,7 +45,7 @@ export function matchFiles(files, query, limit = 60) {
   const scored = [];
   for (const f of files) {
     const low = f.toLowerCase();
-    const name = low.slice(low.lastIndexOf("/") + 1);
+    const name = low.slice(Math.max(low.lastIndexOf("/"), low.lastIndexOf("\\")) + 1);
     let s = name.startsWith(q) ? 0 : name.includes(q) ? 1 : low.includes(q) ? 2 : subsequence(low, q) ? 3 : -1;
     if (s < 0) continue;
     scored.push([s, f.length, f]);

@@ -2,7 +2,7 @@
 
 Coding agents in the [Herdr](https://herdr.dev) desktop app as chat windows instead of their terminal UIs. It works with Claude Code, Codex, OpenCode and omp. It reads the transcript each agent already writes and draws it as messages. What you type is pasted into the agent's own terminal, so the agent runs untouched and its terminal is one click away.
 
-Everything lives in this folder: the Herdr mod, its installer, its tests and the research behind the adapters. Needs Herdr, `python3` (the installer) and, for OpenCode, `sqlite3`; Node only to run the tests.
+Everything lives in this folder: the Herdr mod, its installer, its tests and the research behind the adapters. Needs Herdr, `python3` (the installer; on Windows, `install.ps1` needs no Python but Git for Windows instead) and, for OpenCode, `sqlite3`; Node only to run the tests.
 
 ## Install
 
@@ -13,6 +13,7 @@ Herdr must be open.
 ./install.sh --link     # the mod symlinked to this checkout (development)
 ./install.sh --refresh  # after a Herdr update: clone Herdr's tab bar again
 ./install.sh --remove   # take it out, back to Herdr's own layout
+# Settings > Look > Agents UI > Chat width: 1 (narrowest) to 5 (the whole pane); 2 is the default
 ```
 
 The installer clones Herdr's `main` layout as `agents-ui` ("Agents UI") and changes two things. Pane headers become agents-ui's, and the tab bar becomes a clone of Herdr's whose **+** opens agents-ui's menu. It updates the mod's files in place and refuses to replace folders it didn't make. `ctrl-shift-l` or Settings > Look switches back to any other layout.
@@ -74,6 +75,8 @@ How it works: a chat is a pane of the `agents-ui` mod split beside the agent's t
 | Path | What it is |
 | --- | --- |
 | `install.sh` | Installer: the mod, the `agents-ui-tabs` clone, the `agents-ui` layout. |
+| `install.ps1` | The same installer for Windows (PowerShell); `install.sh` hands over to it under Git Bash. |
+| `mods/agents-ui/sys.js` | Running programs: on Windows, the helper scripts go through Git for Windows' bash with the person's whole PATH. |
 | `mods/agents-ui/main.js` | Entry point: picks the part from the copy's props (a mod can't import another mod's files, so it is one mod). |
 | `mods/agents-ui/header.js` | Pane header (`{pane, terminal}`): name, folder and branch, status, split/zoom/close on hover, and last (so it never moves) the `UI: 💬 / </>` button. |
 | `mods/agents-ui/chat.js` | Chat pane (`{terminal, kind}`): finds and polls the transcript, draws messages, tools, thinking, the agent's pending question, and the composer. |

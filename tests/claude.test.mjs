@@ -23,3 +23,13 @@ test("tool output loses terminal colour codes", () => {
   claude.apply(m, line({ type: "user", uuid: "u3", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "tu1", content: "\u001b[1m\u001b[36m.\u001b[39;49m\u001b[0m ok" }] } }));
   assert.equal(m.tools.get("tu1").tool.output, ". ok");
 });
+
+test("a message sent while Claude works (a queued_command attachment) shows as the person's", () => {
+  const m = new ChatModel();
+  const rec = line({ type: "attachment", uuid: "q1", parentUuid: "a1",
+    attachment: { type: "queued_command", prompt: "messages reappeared, wth", commandMode: "prompt" } });
+  assert.match(JSON.stringify(rec), new RegExp(claude.filter));
+  claude.apply(m, rec);
+  assert.equal(m.items.at(-1).role, "user");
+  assert.equal(m.items.at(-1).text, "messages reappeared, wth");
+});

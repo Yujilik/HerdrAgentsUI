@@ -10,6 +10,41 @@ import { ompSessions } from "../core/sessions.js";
 const texts = (content) => (typeof content === "string" ? content : (Array.isArray(content) ? content : [])
   .map((c) => (c?.type === "text" ? c.text : c?.type === "image" ? "[image]" : "")).filter(Boolean).join("\n"));
 
+// Without a breadcrumb (omp names it after the tty, or tmux, kitty, WezTerm,
+// Windows Terminal...: a Herdr terminal on Windows has none of them), the
+// sessions written since the terminal started whose header (line 2) has its
+// folder, newest first (omp makes the file at the first message). Each comes
+// as its path, then the start of its last user message, then a \001 line.
+const CANDIDATES = `
+cwd=$1; alt=$2; since=$3; n=0
+ls -t "$HOME"/.omp/agent/sessions/*/*.jsonl 2>/dev/null | head -80 | while read -r f; do
+  m=$(stat -c %Y "$f" 2>/dev/null || stat -f %m "$f")
+  [ "$m" -ge "$since" ] || break
+  head -n 2 "$f" | grep -qF -e "\\"cwd\\":\\"$cwd\\"" -e "\\"cwd\\":\\"$alt\\"" || continue
+  echo "$f"; grep -F '"role":"user"' "$f" | tail -n 1 | cut -c1-3000; printf '\\001\\n'
+  n=$((n + 1)); [ "$n" -ge 8 ] && break
+done; true`;
+
+// The start of a session's last user message, from its (maybe cut) JSON line:
+// its first words, without the <hc> wrapper Herdr's hc send adds.
+export function lastAsked(line) {
+  const m = /"text":"((?:[^"\\]|\\.)*)/.exec(String(line ?? ""));
+  if (!m) return "";
+  let t;
+  try { t = JSON.parse(`"${m[1]}"`); } catch { t = m[1]; }
+  return t.replace(/<\/?hc[^>]*>/g, "").split("\n").map((l) => l.trim()).find(Boolean)?.slice(0, 40) ?? "";
+}
+
+// Of several sessions in one folder, the one this terminal's screen shows:
+// its last message on screen (spacing aside: lines wrap). Else the newest.
+export function pickShown(candidates, screenText) {
+  const squash = (s) => String(s).replace(/\s+/g, "");
+  const shown = squash(screenText);
+  return candidates.find((c) => c.asked && shown.includes(squash(c.asked))) ?? candidates[0] ?? null;
+}
+const jsonText = (s) => JSON.stringify(String(s ?? "")).slice(1, -1);
+const otherDrive = (cwd) => String(cwd ?? "").replace(/^([A-Za-z])(?=:[\\/])/, (d) => (d === d.toUpperCase() ? d.toLowerCase() : d.toUpperCase()));
+
 // The breadcrumb's session file, from its text.
 export function breadcrumbFile(text) {
   const line = String(text ?? "").split("\n")[1]?.trim();
@@ -34,12 +69,27 @@ export const omp = {
   },
   resume: (s) => [{ send: `/resume ${s.id}` }],
 
-  async locate({ pid }, io) {
+  async locate({ pid, cwd, created }, io) {
     if (!pid) return null;
-    const tty = (await io.exec("ps", ["-o", "tty=", "-p", String(pid)])).stdout.trim().replace(/^\/dev\//, "").replace(/\//g, "-");
-    if (!tty || tty === "??") return null;
-    const file = breadcrumbFile(await io.readTextFile(`${io.home}/.omp/agent/terminal-sessions/${tty}`));
-    return file ? { file } : null;
+    const windows = /^[A-Za-z]:[\\/]/.test(io.home ?? "");
+    if (!windows) {
+      const tty = (await io.exec("ps", ["-o", "tty=", "-p", String(pid)])).stdout.trim().replace(/^\/dev\//, "").replace(/\//g, "-");
+      // With a tty, omp writes the breadcrumb soon: wait for it rather than
+      // guess (another omp in the folder may be writing meanwhile).
+      if (tty && tty !== "??") {
+        const file = breadcrumbFile(await io.readTextFile(`${io.home}/.omp/agent/terminal-sessions/${tty}`));
+        return file ? { file } : null;
+      }
+    }
+    if (!cwd) return null;
+    const since = Math.floor((Number(created) || 0) / 1000) - 5;
+    const r = await io.exec("sh", ["-c", CANDIDATES, "sh", jsonText(cwd), jsonText(otherDrive(cwd)), String(Math.max(0, since))], { timeout: 15000 });
+    const candidates = r.stdout.split("\u0001\n").map((b) => b.split("\n")).filter((b) => b[0]?.trim())
+      .map(([file, user]) => ({ file: file.trim(), asked: lastAsked(user) }));
+    if (candidates.length < 2) return candidates[0] ? { file: candidates[0].file } : null;
+    // Another omp in this folder may have written since: ask the screen.
+    const text = io.terminal && io.hc ? await io.hc(["read", io.terminal, "--lines", "400"]).then((s) => (s.code === 0 ? s.stdout : ""), () => "") : "";
+    return { file: pickShown(candidates, text).file };
   },
 
   apply(model, d) {

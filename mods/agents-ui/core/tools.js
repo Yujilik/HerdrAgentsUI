@@ -2,7 +2,7 @@
 // across agents ("Bash" / "shell" / "exec_command" all read the same way).
 // Pure.
 
-const base = (p) => (typeof p === "string" ? p.replace(/\/+$/, "").split("/").pop() : "");
+const base = (p) => (typeof p === "string" ? p.replace(/[\\/]+$/, "").split(/[\\/]/).pop() : "");
 const first = (s, n = 120) => {
   if (typeof s !== "string") return "";
   const line = s.split("\n").find((l) => l.trim()) ?? "";

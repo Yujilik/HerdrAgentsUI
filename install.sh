@@ -12,6 +12,14 @@
 # folder that every pane header uses is never deleted while Herdr shows it.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
+
+# Windows (Git Bash, MSYS, Cygwin): the native installer does it.
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*)
+    ps=powershell.exe; command -v pwsh.exe >/dev/null 2>&1 && ps=pwsh.exe
+    exec "$ps" -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w "$here/install.ps1")" "$@" ;;
+esac
+
 home=${HERDR_APP_HOME:-$HOME/.config/herdr-app}
 mode=${1:-copy}
 mark=.herdr-agents-ui
@@ -106,6 +114,13 @@ walk(tree)
 if not found["header"]:
     sys.exit("Herdr's main layout has no sheet-pane header to replace; agents-ui can't add its switch")
 tree["title"] = "Agents UI"
+# Settings > Look: how wide the chat's column is (chat.js reads it with layoutOptions()).
+tree.setdefault("options", {})["chat_width"] = {
+    "kind": "choice", "label": "Chat width",
+    "description": "How wide the chat's messages and message box are: 1 is narrowest, 5 fills the pane.",
+    "default": "2",
+    "choices": [{"value": str(n), "label": str(n)} for n in range(1, 6)],
+}
 with open(path, "w", encoding="utf-8") as out:
     json.dump(tree, out, indent=2, ensure_ascii=False)
     out.write("\n")

@@ -6,6 +6,7 @@
 
 import { div, svg, image } from "gpui-kit";
 import { h_flex } from "gpui-base";
+import { under } from "./sys.js";
 import { panes, focused, run, theme, home, shared, nextCommand, notify } from "herdr";
 import { chatKind, terminalOf, toggle, showChat, showTerminal } from "./actions.js";
 
@@ -15,7 +16,8 @@ const PANE_ICON = (n) => `mods/pane/${n}.svg`; // Herdr's own pane icons
 function folder(cwd) {
   if (!cwd) return "";
   const h = home();
-  return cwd === h ? "~" : cwd.startsWith(h + "/") ? "~" + cwd.slice(h.length) : cwd;
+  const rest = under(cwd, h);
+  return cwd === h ? "~" : rest != null ? "~/" + rest.replace(/\\/g, "/") : cwd;
 }
 
 function icon(p, size, color) {

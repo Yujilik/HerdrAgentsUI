@@ -9,11 +9,18 @@ import { permOf } from "../core/controls.js";
 
 import { toolSummary } from "../core/tools.js";
 
+// A value as it reads inside a JSON string (C:\\Users on Windows), for grep -F over JSONL.
+const jsonText = (s) => JSON.stringify(String(s ?? "")).slice(1, -1);
+// A Windows folder with its drive letter's other case (C:\\x -> c:\\x): Codex
+// may write either. (Git for Windows' grep -iF aborts, so both are matched.)
+const otherDrive = (cwd) => String(cwd ?? "").replace(/^([A-Za-z])(?=:[\\/])/, (d) => (d === d.toUpperCase() ? d.toLowerCase() : d.toUpperCase()));
+
 // The rollout a Codex process has open, else the one it resumed, else the
 // newest for its folder. A rewind (Esc Esc) starts a new segment of the
 // thread, rollout-<time>-<thread>_<segment>.jsonl, so `resume` names a thread.
 const FIND = `
-pid=$1; cwd=$2; want=$3; name=$4
+pid=$1; cwd=$2; want=$3; name=$4 # cwd and name as JSON writes them
+alt=\${5:-$2} # the folder with its drive letter's other case (Codex may write c: for C:)
 kids=$(pgrep -P "$pid" 2>/dev/null); grand=$(for c in $kids; do pgrep -P "$c" 2>/dev/null; done)
 for p in $pid $kids $grand; do
   f=$(lsof -p "$p" -Fn 2>/dev/null | sed -n 's/^n\\(.*\\/sessions\\/.*\\/rollout-.*\\.jsonl\\)$/\\1/p' | head -1)
@@ -23,13 +30,13 @@ done
 if [ -n "$name" ]; then
   ids=$(grep -F "\\"thread_name\\":\\"$name\\"" "$HOME/.codex/session_index.jsonl" 2>/dev/null | sed -n 's/^{"id":"\\([^"]*\\)".*/\\1/p' | sort -u)
   found=$(for id in $ids; do ls "$HOME"/.codex/sessions/*/*/*/rollout-*-"$id".jsonl "$HOME"/.codex/sessions/*/*/*/rollout-*-"$id"_*.jsonl 2>/dev/null; done | xargs ls -t 2>/dev/null | while read -r f; do
-    head -c 4000 "$f" | head -n 1 | grep -qF "\\"cwd\\":\\"$cwd\\"" && { echo "$f"; break; }
+    head -c 4000 "$f" | head -n 1 | grep -qF -e "\\"cwd\\":\\"$cwd\\"" -e "\\"cwd\\":\\"$alt\\"" && { echo "$f"; break; }
   done)
   [ -n "$found" ] && { echo "$found"; exit 0; }
 fi
 if [ -n "$want" ]; then ls -t "$HOME"/.codex/sessions/*/*/*/rollout-*-"$want".jsonl "$HOME"/.codex/sessions/*/*/*/rollout-*-"$want"_*.jsonl 2>/dev/null | head -1; exit 0; fi
 ls -t "$HOME"/.codex/sessions/*/*/*/rollout-*.jsonl 2>/dev/null | head -20 | while read -r f; do
-  head -n 1 "$f" | grep -qF "\\"cwd\\":\\"$cwd\\"" && { echo "$f"; break; }
+  head -n 1 "$f" | grep -qF -e "\\"cwd\\":\\"$cwd\\"" -e "\\"cwd\\":\\"$alt\\"" && { echo "$f"; break; }
 done
 `;
 
@@ -60,9 +67,9 @@ export function segmentsBefore(rows, file) {
 
 // The folder's rollouts: "<mtime seconds>\t<thread id>".
 const LIST = `
-cwd=$1
+cwd=$1; alt=\${2:-$1} # see FIND
 ls -t "$HOME"/.codex/sessions/*/*/*/rollout-*.jsonl 2>/dev/null | head -400 | while read -r f; do
-  head -c 4000 "$f" | head -n 1 | grep -qF "\\"cwd\\":\\"$cwd\\"" || continue
+  head -c 4000 "$f" | head -n 1 | grep -qF -e "\\"cwd\\":\\"$cwd\\"" -e "\\"cwd\\":\\"$alt\\"" || continue
   b=$(basename "$f" .jsonl); th=\${b#rollout-*T??-??-??-}; th=\${th%%_*}
   printf '%s\t%s\n' "$(stat -c %Y "$f" 2>/dev/null || stat -f %m "$f")" "$th"
 done
@@ -167,7 +174,7 @@ export const codex = {
   async sessions({ cwd }, io) {
     if (!cwd) return [];
     const [list, index] = await Promise.all([
-      io.exec("sh", ["-c", LIST, "sh", cwd], { timeout: 20000 }),
+      io.exec("sh", ["-c", LIST, "sh", jsonText(cwd), jsonText(otherDrive(cwd))], { timeout: 20000 }),
       io.exec("sh", ["-c", 'tail -n 4000 "$HOME/.codex/session_index.jsonl" 2>/dev/null'], { timeout: 15000 }),
     ]);
     return codexSessions(list.stdout.split("\n").filter(Boolean), index.stdout.split("\n"));
@@ -177,7 +184,7 @@ export const codex = {
   async locate({ pid, cwd, argv, title }, io) {
     if (!pid) return null;
     const name = threadName(title, cwd);
-    const r = await io.exec("sh", ["-c", FIND, "sh", String(pid), cwd ?? "", resumeId(argv) ?? "", name ?? ""], { timeout: 15000 });
+    const r = await io.exec("sh", ["-c", FIND, "sh", String(pid), jsonText(cwd), resumeId(argv) ?? "", name ? jsonText(name) : "", jsonText(otherDrive(cwd))], { timeout: 15000 });
     const file = r.stdout.trim().split("\n")[0];
     if (!file) return null;
     const seg = await io.exec("sh", ["-c", SEGMENTS, "sh", file], { timeout: 15000 });

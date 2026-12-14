@@ -11,7 +11,8 @@
 
 import { div, svg, image } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input } from "gpui-base";
-import { theme, spaces, panes, knownAgents, exec, run, openOverlay, closeOverlay, keys, window, shared, setShared, notify } from "herdr";
+import { exec } from "./sys.js";
+import { theme, spaces, panes, knownAgents, run, openOverlay, closeOverlay, keys, window, shared, setShared, notify } from "herdr";
 import { PROVIDERS, startArgv } from "./core/providers.js";
 import { startAgent } from "./actions.js";
 

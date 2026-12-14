@@ -2,13 +2,17 @@
 // their effort levels), its / commands and its skills. Loaded once per agent
 // and folder; the last answer is kept on disk so the menus open at once.
 
-import { exec, home, appHome, checking } from "herdr";
+import { home, appHome, checking } from "herdr";
+import { exec } from "./sys.js";
 import * as fs from "fs/promises";
 import { CLAUDE_COMMANDS, CODEX_COMMANDS, OMP_COMMANDS, OPENCODE_COMMANDS, parseSkills } from "./core/commands.js";
 import { providerFor, CLAUDE_MODELS, claudeInfo, parseOpencodeAgents } from "./core/providers.js";
 
 const FILE = () => `${appHome()}/data/agents-ui/catalog.json`;
 const FRESH_MS = 10 * 60 * 1000;
+// A list without models (the agent wasn't found, or didn't answer) is asked again soon.
+const EMPTY_MS = 30 * 1000;
+const freshFor = (cat) => (cat?.models?.length ? FRESH_MS : EMPTY_MS);
 const cmd = ([name, desc]) => ({ name, desc, kind: "cmd" });
 
 // Each folder holding <skill>/SKILL.md, or <command>.md with `md`, printed as
@@ -93,12 +97,17 @@ export async function loadCatalog(kind, cwd, onUpdate) {
   const key = `${kind}|${cwd ?? ""}`;
   const all = await readDisk();
   const kept = all[key];
-  if (kept && Date.now() - kept.at < FRESH_MS) return kept.cat;
+  if (kept && Date.now() - kept.at < freshFor(kept.cat)) return kept.cat;
   if (!loading.has(key)) {
     loading.set(key, build(kind, cwd).then(async (cat) => {
       loading.delete(key);
-      if (!cat.complete && kept) return kept.cat; // Claude didn't answer: keep the last good list
-      all[key] = { at: Date.now(), cat };
+      // Claude didn't answer: keep the last good list.
+      if (!cat.complete && kept) return kept.cat;
+      let at = Date.now();
+      // No models this time (the agent wasn't found, or didn't list them):
+      // the last ones stay, with what's new otherwise, and are asked again soon.
+      if (!cat.models?.length && kept?.cat?.models?.length) { cat = { ...cat, models: kept.cat.models }; at -= FRESH_MS - EMPTY_MS; }
+      all[key] = { at, cat };
       await fs.mkdir(`${appHome()}/data/agents-ui`, { recursive: true }).catch(() => {});
       await fs.writeFile(FILE(), JSON.stringify(all)).catch(() => {});
       return cat;

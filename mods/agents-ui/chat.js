@@ -8,13 +8,14 @@
 
 import { div, svg, image } from "gpui-kit";
 import { h_flex, v_flex, TextView, TextareaState, Textarea, InputState, Input, ScrollHandle, Popup } from "gpui-base";
-import { agents, panes, focused, run, theme, home, appHome, checking, readTextFile, writeTextFile, exec, hc, pickFiles, shared, setShared, nextCommand, layout, window as appWindow } from "herdr";
+import { exec, openFile, revealFile, under } from "./sys.js";
+import { agents, panes, focused, run, theme, home, appHome, checking, readTextFile, writeTextFile, hc, pickFiles, shared, setShared, nextCommand, layout, layoutOptions, window as appWindow } from "herdr";
 import * as fs from "fs/promises";
 import { ChatModel, clip } from "./core/model.js";
 import { toolLabel } from "./core/tools.js";
 import { parsePrompt } from "./core/prompt.js";
 import { matchCommands, parseFooter } from "./core/commands.js";
-import { TOGGLES, CYCLE, MODES, PERMS, switchSteps, toggleSteps, keysFor, matchModel } from "./core/controls.js";
+import { TOGGLES, CYCLE, MODES, PERMS, SEND_NOW, stopKeys, switchSteps, toggleSteps, keysFor, matchModel } from "./core/controls.js";
 import { editsOf, fileName } from "./core/diff.js";
 import { planOf, latestPlan, isAgentTool } from "./core/plan.js";
 import { IMAGE, withAttachments, splitAttachments, atToken, matchFiles } from "./core/files.js";
@@ -41,19 +42,46 @@ const ICON = (n) => `mods/agents-ui/icons/${n}.svg`;
 // Set to true to log to <app home>/data/agents-ui/debug.log.
 const DEBUG = false;
 let debugBuf = "";
-function debug(...args) {
+let debugWrite = Promise.resolve();
+export function debug(...args) {
   if (!DEBUG || checking()) return;
   debugBuf += new Date().toISOString() + " " + args.map((a) => (typeof a === "string" ? a : JSON.stringify(a))).join(" ") + "\n";
   const dir = `${appHome()}/data/agents-ui`;
-  fs.mkdir(dir, { recursive: true }).then(() => fs.readFile(`${dir}/debug.log`, "utf8").catch(() => ""))
-    .then((old) => { const out = (old + debugBuf).slice(-200000); debugBuf = ""; return fs.writeFile(`${dir}/debug.log`, out); })
-    .catch(() => {});
+  // One write at a time: two at once would each read the old file and the last would win.
+  debugWrite = debugWrite.then(async () => {
+    if (!debugBuf) return;
+    const add = debugBuf;
+    debugBuf = "";
+    await fs.mkdir(dir, { recursive: true }).catch(() => {});
+    const old = await fs.readFile(`${dir}/debug.log`, "utf8").catch(() => "");
+    await fs.writeFile(`${dir}/debug.log`, (old + add).slice(-200000));
+  }).catch(() => {});
 }
+const LOST_MS = 20000; // idle this long without a sent message showing: it didn't arrive
+const LOST_KEEP_MS = 10 * 60 * 1000; // then it offers Send again this long
 const sleep = (cx, ms) => new Promise((res) => cx.timer.after(ms, () => res()));
 const SHOWN_TURNS = 60;
 const MONO = "JetBrains Mono";
-// Messages and the composer keep to a column this wide, centred, as chat apps do.
-const COLUMN = 640;
+// Messages, the working line and the composer keep to one centred column, as
+// chat apps do. Its width is the layout's "Chat width" option (Settings > Look;
+// install.sh declares it): 1 (narrowest) to 5 (the whole pane, null), else 2.
+const CHAT_WIDTHS = { 1: 520, 2: 640, 3: 880, 4: 1200, 5: null };
+const DEFAULT_WIDTH = "2";
+const columnWidth = () => {
+  let v = null;
+  try { v = layoutOptions()?.chat_width; } catch {}
+  return Object.prototype.hasOwnProperty.call(CHAT_WIDTHS, v) ? CHAT_WIDTHS[v] : CHAT_WIDTHS[DEFAULT_WIDTH];
+};
+const column = (el) => {
+  const w = columnWidth();
+  return h_flex().w_full().justify_center().child(div().w_full().min_w(0).when(w != null, (d) => d.max_w(w)).child(el));
+};
+// A column narrower than the default: the composer's toolbar gives up some text to fit.
+const tightColumn = () => (columnWidth() ?? Infinity) < CHAT_WIDTHS[DEFAULT_WIDTH];
+// The space beside the column, the same above and below the messages.
+const SIDE = 16;
+// Pickers that open over the chat stay this wide at most, whatever the column.
+const POPUP_MAX = 640;
 const TYPEABLE = /^[a-z0-9 /._=:-]+$/;
 
 // A person's message as they typed it: no Markdown, line breaks kept.
@@ -76,6 +104,7 @@ export class ChatView {
   init(given, cx) {
     this.terminal = given.terminal ?? null;
     this.kind = given.kind ?? null;
+    this.born = Date.now();
     debug("init", given);
     this.model = new ChatModel();
     this.sess = null;
@@ -147,7 +176,7 @@ export class ChatView {
     this.input.on("blur", (_e, cx) => { this.focused = false; cx.notify(); });
     if (checking() || !this.terminal) return;
     sweep();
-    cx.spawn(async (cx) => this.loop(cx));
+    this.startReading(cx);
     // The palette's "agents-ui.toggle"; in the agents-ui layout the header answers it.
     cx.spawn(async (cx) => {
       for (;;) {
@@ -183,10 +212,29 @@ export class ChatView {
 
   // ---- reading ------------------------------------------------------------
 
-  async loop(cx) {
+  // The reading loop. One runs at a time: starting another (gen) stops the one before.
+  startReading(cx) {
+    const gen = (this.loopGen = (this.loopGen ?? 0) + 1);
+    this.beat = Date.now();
+    cx.spawn(async (cx) => this.loop(cx, gen));
+  }
+
+  // A loop that stopped beating (a reload of the mod can strand its task, and
+  // then the chat never reads again) is replaced the next time the chat draws.
+  // A pass can take up to ~40 s (a slow exec times out at 20 s, twice).
+  watchLoop(cx) {
+    if (checking() || Date.now() - (this.beat ?? Date.now()) < 60000) return;
+    debug("loop stalled; restarting", this.terminal);
+    this.locateNow = true;
+    this.startReading(cx);
+  }
+
+  async loop(cx, gen) {
     this.drawV = 0;
     let lastLocate = 0;
     for (;;) {
+      if (gen !== this.loopGen) return;
+      this.beat = Date.now();
       const status = this.agent()?.status ?? null;
       const before = `${this.model.version}|${status}|${JSON.stringify(this.prompt)}|${this.err}|${this.note}|${JSON.stringify(this.foot)}|${this.catV}|${Object.keys(this.wants).length}|${this.drawV}|${JSON.stringify(this.live)}`;
       try {
@@ -216,6 +264,7 @@ export class ChatView {
         this.err = String(e?.message ?? e);
         debug("loop error", this.err, e?.stack ?? "");
       }
+      this.alive = Date.now(); // Herdr answered this pass's calls
       while (this.jobs.length) await this.jobs.shift()();
       if (this.ask?.fresh) { this.ask.fresh = false; for (const st of this.otherIn) st.set_value(""); }
       this.settlePending();
@@ -278,6 +327,7 @@ export class ChatView {
     }
     for (let k = 0; k < 6; k++) {
       const r = await readLines(s.file, s.offset, { filter: s.adapter.filter ?? "", skipFirst: s.skipFirst });
+      debug("pull", this.terminal, s.offset, "->", r.offset, r.size, r.lines.length, "items", this.model.items.length);
       if (r.missing) return;
       if (s.offset === 0 && r.skipped) s.skipped = true;
       s.offset = r.offset;
@@ -300,7 +350,39 @@ export class ChatView {
     const words = (text) => splitAttachments(String(text).replace(/\[Image #\d+\]/g, ""), known).text
       .split("\n").map((l) => l.trim()).filter((l) => l && !known(l.replace(/^"|"$/g, ""))).join("\n");
     const recent = this.model.items.filter((i) => i.role === "user").slice(-20).map((i) => words(i.text));
-    this.pending = this.pending.filter((p) => !recent.includes(words(p.text)) && Date.now() - p.at < 120000);
+    const st = this.agent()?.status;
+    const busy = st === "working" || st === "blocked";
+    const now = Date.now();
+    this.pending = this.pending.filter((p) => {
+      if (recent.includes(words(p.text))) return false;
+      // While the agent works it may hold a message until its next step, for
+      // as long as the turn lasts. Idle a while and still not in its
+      // transcript: it never got it. A /command or !shell line shows no
+      // message of its own, so it just goes.
+      // Before the transcript is found, nothing can show it arrived.
+      if (busy || !this.sess) { p.idle = null; return true; }
+      p.idle ??= now;
+      const gone = now - p.at > LOST_MS && now - p.idle > LOST_MS;
+      if (gone && /^[/!]/.test(p.text.trim())) return false;
+      p.lost = gone;
+      return now - p.idle < LOST_KEEP_MS;
+    });
+  }
+
+  resend(cx, p) {
+    this.pending = this.pending.filter((x) => x !== p);
+    this.pending.push({ text: p.text, at: Date.now() });
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try { await sendText(this.terminal, p.text); }
+      catch (e) { this.err = `Couldn't send: ${e?.message ?? e}`; }
+      cx.notify();
+    });
+  }
+
+  dismiss(cx, p) {
+    this.pending = this.pending.filter((x) => x !== p);
+    cx.notify();
   }
 
   // The footer, keeping Claude's effort: its "◐ medium · /effort" line goes
@@ -703,7 +785,7 @@ export class ChatView {
     const empty = h.loading && !rows.length ? h_flex().p(10).gap(8).items_center().text_size(12).text_color(t.dim).child(svg(ICON("spinner")).size(12).spin(900)).child("Reading…")
       : h.err ? div().p(10).text_size(12).text_color(t.blocked).child(h.err)
       : div().p(10).text_size(12).text_color(t.dim).child("No earlier conversations in this folder");
-    return v_flex().id("rjc-hist").w(380).max_w(COLUMN).rounded(10).border_1().border_color(t.border).bg(t.raised).p(4).gap(1)
+    return v_flex().id("rjc-hist").w(380).max_w(POPUP_MAX).rounded(10).border_1().border_color(t.border).bg(t.raised).p(4).gap(1)
       .on_mouse_down_out((_e, cx) => this.closePanel(cx))
       .child(h_flex().px(6).pt(2).pb(4).items_center()
         .child(div().flex_1().text_size(12).font_semibold().child("Conversations in this folder"))
@@ -900,7 +982,41 @@ export class ChatView {
   }
 
   interrupt(cx) {
-    cx.spawn(async (cx) => { await hc(["interrupt", this.terminal]); cx.notify(); });
+    cx.spawn(async (cx) => { await this.stopTurn(cx); cx.notify(); });
+  }
+
+  // Stops the agent's turn with its own keys (OpenCode needs Esc twice).
+  async stopTurn(cx) {
+    const keys = stopKeys(this.kindNow());
+    if (keys.length === 1) { await hc(["interrupt", this.terminal]); return; }
+    for (const [i, k] of keys.entries()) { if (i) await sleep(cx, 200); await sendKeys(this.terminal, k); }
+  }
+
+  // Messages waiting for the agent's next step, sent now: the turn stops and
+  // the agent takes them (see SEND_NOW). Its reply so far stays.
+  canSendNow() {
+    return this.pending.some((p) => !p.lost) && this.agent()?.status === "working" && Boolean(SEND_NOW[this.kindNow()]);
+  }
+
+  sendNow(cx) {
+    const how = SEND_NOW[this.kindNow()];
+    if (!how || this.sendingNow) return;
+    this.sendingNow = true;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        await this.stopTurn(cx);
+        if (how.then.length) {
+          for (let i = 0; i < 40 && this.agent()?.status === "working"; i++) await sleep(cx, 200);
+          await sleep(cx, 250);
+          await sendKeys(this.terminal, ...how.then);
+        }
+      } catch (e) {
+        this.err = `Couldn't send now: ${e?.message ?? e}`;
+      }
+      this.sendingNow = false;
+      cx.notify();
+    });
   }
 
   showTerminal() {
@@ -922,6 +1038,7 @@ export class ChatView {
   // ---- drawing ------------------------------------------------------------
 
   render(cx) {
+    this.watchLoop(cx);
     const t = theme();
     const ag = this.agent();
     if (this.model.version !== this.seen || this.pending.length !== this.seenPending) {
@@ -944,7 +1061,7 @@ export class ChatView {
         div().flex_1().min_h(0).relative()
           .child(
             v_flex().id("rjc-scroll").size_full().overflow_y_scrollbar().track_scroll(this.scroll)
-              .px(18).pt(16).pb(8).gap(16)
+              .px(SIDE).pt(16).pb(8).gap(16)
               // A wheel up lets go of the bottom at once (otherwise the next
               // redraw pulls the view back down, and it shakes); coming back
               // down to the end follows again.
@@ -954,7 +1071,7 @@ export class ChatView {
                 const atEnd = !up && Math.abs(pos.y) + view.height >= all.height - 24;
                 if (this.follow !== atEnd) { this.follow = atEnd; cx.notify(); }
               })
-              .children(rows.map((r) => h_flex().w_full().justify_center().child(div().w_full().max_w(COLUMN).min_w(0).child(r)))))
+              .children(rows.map((r) => column(r))))
           .when(!this.follow, (el) => el.child(
             div().id("rjc-jump").absolute().bottom(12).right(18).size(30).rounded(15).bg(t.raised).border_1().border_color(t.border)
               .flex().items_center().justify_center().cursor_pointer().hover((s) => s.bg(t.hover))
@@ -999,7 +1116,7 @@ export class ChatView {
       else if (turn.kind === "note") out.push(this.noteRow(t, turn.item));
       else out.push(this.assistantRow(t, turn));
     }
-    for (const [k, p] of this.pending.entries()) out.push(this.userRow(t, cx, `pending-${k}`, p.text, [], true));
+    for (const [k, p] of this.pending.entries()) out.push(this.userRow(t, cx, `pending-${k}`, p.text, [], p, k === this.pending.length - 1));
     const live = this.liveText();
     if (live) out.push(this.liveRow(t, live, Boolean(this.live?.preview)));
     if (this.model.lastTurnMs && this.agent()?.status !== "working" && turns.at(-1)?.kind === "assistant")
@@ -1008,7 +1125,11 @@ export class ChatView {
     return out;
   }
 
-  userRow(t, cx, id, text, images, pending) {
+  // `sent` is the pending message (see send) while the agent hasn't got it.
+  userRow(t, cx, id, text, images, sent, lastPending = false) {
+    const pending = Boolean(sent);
+    const lost = Boolean(sent?.lost);
+    const waiting = this.pending.filter((p) => !p.lost).length;
     const hovered = this.hover === id;
     // Files sent from here ride on the message's last lines: drawn, not spelled out.
     const split = splitAttachments(text, (p) => this.sent.has(p) || isOurs(p));
@@ -1031,7 +1152,15 @@ export class ChatView {
           .when(docs.length > 0, (el) => el.child(h_flex().gap(6).flex_wrap().children(docs.map((f, i) => this.fileChip(t, `${id}-d${i}`, f)))))
           .when(Boolean(body), (el) => el.child(div().child(body)))))
       .child(h_flex().h(18).gap(6).items_center().text_size(11.5).text_color(t.dim)
-        .when(pending, (el) => el.child("Sending…"))
+        .when(lost, (el) => el.child(div().text_color(t.ansi3).child("Didn't reach the agent"))
+          .child(this.rowLink(t, `${id}-again`, "Send again", "Send this message to the agent again", (cx) => this.resend(cx, sent)))
+          .child(this.rowLink(t, `${id}-drop`, "Dismiss", "Remove this message from the chat", (cx) => this.dismiss(cx, sent))))
+        .when(pending && !lost, (el) => el.child(this.sendingNow ? "Sending now…" : lastPending && this.canSendNow() ? (waiting > 1 ? "These wait for the agent's next step" : "Waits for the agent's next step") : "Sending…"))
+        // The agent reads it at its next step; this stops the turn so it reads it now.
+        .when(pending && !lost && lastPending && !this.sendingNow && this.canSendNow(), (el) => el.child(
+          div().id("rjc-send-now").px(7).h(18).flex().items_center().rounded(5).cursor_pointer().text_color(t.accent).font_medium()
+            .hover((s) => s.bg(t.hover)).tooltip("Stop the agent's turn so it reads this message now")
+            .on_click((_e, cx) => { cx.stop_propagation(); this.sendNow(cx); }).child(waiting > 1 ? "Send all now" : "Send now")))
         .when(!pending && hovered && this.canEdit(), (el) => el.child(this.editButton(t, id, body)))
         .when(!pending && hovered, (el) => el.child(this.copyButton(t, `cu-${id}`, text))));
   }
@@ -1043,7 +1172,7 @@ export class ChatView {
     return div().id(`pic-${p.key}`).w(W).h(H).rounded(10).overflow_hidden().border_1().border_color(t.border).bg(t.surface)
       .flex().items_center().justify_center()
       .when(Boolean(file), (el) => el.cursor_pointer().tooltip(p.path ?? "Open the image")
-        .on_click((_e, cx) => { cx.stop_propagation(); exec("sh", ["-c", 'open "$1" 2>/dev/null || xdg-open "$1"', "sh", file]); }))
+        .on_click((_e, cx) => { cx.stop_propagation(); openFile(file); }))
       .child(p.rel ? image(p.rel).w(W).h(H) : p.known ? svg(ICON("spinner")).size(14).text_color(t.dim).spin(900)
         : h_flex().gap(6).items_center().text_size(12).text_color(t.dim).child(svg(ICON("image")).size(14)).child("Image"));
   }
@@ -1051,7 +1180,7 @@ export class ChatView {
   fileChip(t, id, path) {
     return h_flex().id(`fchip-${id}`).h(26).px(8).gap(6).items_center().rounded(7).bg(t.surface).border_1().border_color(t.border)
       .text_size(12).cursor_pointer().tooltip(path).hover((s) => s.bg(t.hover))
-      .on_click((_e, cx) => { cx.stop_propagation(); exec("sh", ["-c", 'open -R "$1" 2>/dev/null || xdg-open "$(dirname "$1")"', "sh", path]); })
+      .on_click((_e, cx) => { cx.stop_propagation(); revealFile(path); })
       .child(svg(ICON("file")).size(12).text_color(t.muted))
       .child(div().max_w(220).truncate().child(fileName(path)));
   }
@@ -1309,9 +1438,10 @@ export class ChatView {
   // A path as the person knows it: from the agent's folder, or from home.
   shortPath(p) {
     const s = String(p ?? "");
-    if (this.cwd && s.startsWith(this.cwd + "/")) return s.slice(this.cwd.length + 1);
-    const h = home();
-    return h && s.startsWith(h + "/") ? "~/" + s.slice(h.length + 1) : s;
+    const rel = this.cwd ? under(s, this.cwd) : null;
+    if (rel != null) return rel.replace(/\\/g, "/");
+    const inHome = under(s, home());
+    return inHome != null ? "~/" + inHome.replace(/\\/g, "/") : s;
   }
 
   editBlock(t, b) {
@@ -1526,19 +1656,37 @@ export class ChatView {
       .child(div().text_color(pct >= 75 ? color : t.dim).child(`${pct}%`));
   }
 
+  // The line between the messages and the composer: an error, the agent gone,
+  // or what it's working on. In the messages' column, like everything else.
   status(t, ag, cx) {
-    if (this.err) return h_flex().px(18).py(6).gap(6).items_center().text_size(12).text_color(t.ansi1)
+    const line = this.statusLine(t, ag);
+    return line ? div().px(SIDE).child(column(line)) : div();
+  }
+
+  // Herdr's mods can stop getting answers from it (seen after many reloads of
+  // a mod in one run): every command, file and terminal call waits forever,
+  // so the chat stops updating. Only restarting Herdr ends it.
+  stuck() {
+    return !checking() && Date.now() - (this.alive ?? this.born) > 75000;
+  }
+
+  statusLine(t, ag) {
+    if (this.stuck()) return h_flex().py(6).gap(8).items_center().text_size(12).text_color(t.ansi1)
+      .child(svg(ICON("alert")).size(12).flex_none())
+      .child(div().flex_1().min_w(0).child("Herdr stopped answering this chat, so it can't update. Restarting Herdr fixes it; your terminals keep running."))
+      .child(this.smallButton(t, "rjc-restart", "Restart Herdr", () => run("app.restart", {}), true));
+    if (this.err) return h_flex().py(6).gap(6).items_center().text_size(12).text_color(t.ansi1)
       .child(svg(ICON("alert")).size(12).flex_none()).child(div().flex_1().min_w(0).truncate().child(this.err));
-    if (!ag) return this.sess ? h_flex().px(18).py(6).text_size(12).text_color(t.dim).child("The agent isn't running in this terminal now.") : div();
+    if (!ag) return this.sess ? h_flex().py(6).text_size(12).text_color(t.dim).child("The agent isn't running in this terminal now.") : null;
     if (ag.status === "working") {
       const since = ag.since ? elapsed(Date.now() - ag.since) : "";
       const act = this.live?.activity;
-      return h_flex().px(18).py(6).gap(8).items_center().text_size(12.5).text_color(t.muted)
+      return h_flex().py(6).gap(8).items_center().text_size(12.5).text_color(t.muted)
         .child(svg(ICON("spinner")).size(13).text_color(t.working).spin(900))
         .child(div().flex_none().text_color(t.foreground).child(act?.word ?? "Working"))
         .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(act?.detail ? act.detail : since));
     }
-    return div();
+    return null;
   }
 
   // The latest tool call still waiting, if its name matches.
@@ -1709,8 +1857,8 @@ export class ChatView {
     const plan = blocked ? null : this.planPanel(t);
     const agentsNow = this.runningAgents(t);
     const card = ask ? this.askCard(t, ask) : blocked && this.prompt ? this.promptCard(t) : null;
-    const col = (el) => h_flex().w_full().justify_center().child(div().w_full().max_w(COLUMN).min_w(0).child(el));
-    return v_flex().flex_none().px(14).pb(12).pt(4).gap(6)
+    const col = column;
+    return v_flex().flex_none().px(SIDE).pb(12).pt(4).gap(6)
       // Files dropped on the composer are attached.
       .on_drop((e, cx) => this.addFiles(cx, e.paths))
       // Esc closes a picker, from the message box or the model filter.
@@ -1824,7 +1972,7 @@ export class ChatView {
         .on_click((_e, cx) => { cx.stop_propagation(); this.openPanel(cx, "model"); }))
       .tooltip(wait ?? (models.length ? "Model and effort" : "Loading the models…"))
       .when(busy, (el) => el.child(svg(ICON("spinner")).size(11).spin(900)))
-      .child(div().truncate().max_w(240).child(name));
+      .child(div().truncate().max_w(tightColumn() ? 130 : 240).child(name));
     // The picker floats over the chat, its corner on the button.
     out.push(this.floating("rjc-model-pop", modelBtn, "bottom_left", this.panel === "model" ? () => this.modelPanel(t, cur) : null));
     for (const tg of this.toggles(cur).filter((x) => !x.panel)) {
@@ -1847,12 +1995,14 @@ export class ChatView {
     // Codex: the mode, then the permissions preset when it isn't the usual one.
     const perm = kind === "codex" ? PERMS.find((p) => p.id === cur.perm) : null;
     if (perm && perm.id !== "ask") label = cur.mode === "default" ? perm.label : `${label} · ${perm.label}`;
+    const tight = tightColumn();
     const btn = h_flex().id("rjc-mode").flex_none().h(26).px(8).gap(5).items_center().rounded(7).text_size(12.5).text_color(t.muted)
       .when(modes.length > 0, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
         .on_click((_e, cx) => { cx.stop_propagation(); this.openPanel(cx, "mode"); }))
-      .when(modes.length > 0, (el) => el.tooltip(`${CYCLE[kind] ?? "Mode"}${kind === "codex" ? ", permissions and goal" : kind === "omp" ? " and goal" : ""}: choose`))
+      .when(modes.length > 0, (el) => el.tooltip(`${tight ? label + " · " : ""}${CYCLE[kind] ?? "Mode"}${kind === "codex" ? ", permissions and goal" : kind === "omp" ? " and goal" : ""}: choose`))
       .child(svg(ICON(cur.mode === "plan" || cur.mode === "plan mode" || cur.mode === "Plan" ? "plan" : "shield")).size(12))
-      .child(div().child(label));
+      // In a narrow column only the icon shows; the tooltip says the mode.
+      .when(!tight, (el) => el.child(div().child(label)));
     return [this.floating("rjc-mode-pop", btn, "bottom_right", this.panel === "mode" ? () => this.modePanel(t, cur) : null)];
   }
 
@@ -1928,7 +2078,7 @@ export class ChatView {
         .child(div().flex_1().min_w(0).truncate().text_size(12.5).child(m.label))
         .when(m.label !== m.id, (el) => el.child(div().flex_none().max_w(200).truncate().text_size(11).text_color(t.dim).child(m.id))));
     }
-    return v_flex().id("rjc-models").min_w(300).max_w(COLUMN).rounded(10).border_1().border_color(t.border).bg(t.raised).p(4).gap(2)
+    return v_flex().id("rjc-models").min_w(300).max_w(POPUP_MAX).rounded(10).border_1().border_color(t.border).bg(t.raised).p(4).gap(2)
       .on_mouse_down_out((_e, cx) => this.closePanel(cx))
       .child(h_flex().px(6).pt(2).pb(4).gap(8).items_center()
         .child(div().flex_none().text_size(12).font_semibold().child("Model and effort"))
@@ -2026,6 +2176,12 @@ export class ChatView {
       .child(div().w(64).flex_none().text_size(12.5).tooltip("How many times, or for how long (10m, 1h); empty: until you stop it").child(Input.new(this.loopN)))
       .child(div().flex_1().min_w(0).text_size(12.5).child(Input.new(this.loopP)))
       .child(this.smallButton(t, "rjc-loop-go", "Start", (cx) => this.startLoop(cx), ready));
+  }
+
+  // A small text link under a message.
+  rowLink(t, id, label, tip, click) {
+    return div().id(id).px(7).h(18).flex().items_center().rounded(5).cursor_pointer().text_color(t.accent).font_medium()
+      .hover((s) => s.bg(t.hover)).tooltip(tip).on_click((_e, cx) => { cx.stop_propagation(); click(cx); }).child(label);
   }
 
   smallButton(t, id, label, click, primary = false) {
