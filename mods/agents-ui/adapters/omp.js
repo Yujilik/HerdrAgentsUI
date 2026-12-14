@@ -74,12 +74,13 @@ export const omp = {
     const windows = /^[A-Za-z]:[\\/]/.test(io.home ?? "");
     if (!windows) {
       const tty = (await io.exec("ps", ["-o", "tty=", "-p", String(pid)])).stdout.trim().replace(/^\/dev\//, "").replace(/\//g, "-");
-      // With a tty, omp writes the breadcrumb soon: wait for it rather than
-      // guess (another omp in the folder may be writing meanwhile).
-      if (tty && tty !== "??") {
-        const file = breadcrumbFile(await io.readTextFile(`${io.home}/.omp/agent/terminal-sessions/${tty}`));
-        return file ? { file } : null;
-      }
+      // omp names its breadcrumb after the tty and writes it soon: wait for
+      // it rather than guess (another omp in the folder may be writing
+      // meanwhile). No tty (the process just ended): nothing to read yet.
+      // The newest-session guess below is for Windows only.
+      if (!tty || tty === "??") return null;
+      const file = breadcrumbFile(await io.readTextFile(`${io.home}/.omp/agent/terminal-sessions/${tty}`));
+      return file ? { file } : null;
     }
     if (!cwd) return null;
     const since = Math.floor((Number(created) || 0) / 1000) - 5;

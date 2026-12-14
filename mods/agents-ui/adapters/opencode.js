@@ -26,7 +26,7 @@ async function sql(io, query) {
   const r = await io.exec("sh", ["-c", SQL, "sh", DB(io.home), query, NODE_SQL], { timeout: 15000 });
   if (r.code !== 0) {
     const err = r.stderr.trim();
-    throw new Error(/node:sqlite|ERR_UNKNOWN_BUILTIN_MODULE/.test(err) ? "Reading OpenCode's sessions needs sqlite3 or Node.js 22.13+" : err.split("\n")[0] || "Couldn't read OpenCode's sessions");
+    throw new Error(/node:sqlite|ERR_UNKNOWN_BUILTIN_MODULE/.test(err) ? "Reading OpenCode's sessions needs sqlite3 or Node.js 22.13+" : (err.split("\n").find((l) => /^\w*Error\b/.test(l)) ?? err.split("\n")[0]) || "Couldn't read OpenCode's sessions");
   }
   return r.stdout.trim() ? JSON.parse(r.stdout) : [];
 }

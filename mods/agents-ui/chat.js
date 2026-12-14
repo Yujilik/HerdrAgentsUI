@@ -9,7 +9,7 @@
 import { div, svg, image } from "gpui-kit";
 import { h_flex, v_flex, TextView, TextareaState, Textarea, InputState, Input, ScrollHandle, Popup } from "gpui-base";
 import { exec, openFile, revealFile, under } from "./sys.js";
-import { agents, panes, focused, run, theme, home, appHome, checking, readTextFile, writeTextFile, hc, pickFiles, shared, setShared, nextCommand, layout, layoutOptions, window as appWindow } from "herdr";
+import { agents, panes, focused, run, theme, home, appHome, checking, readTextFile, writeTextFile, hc, pickFiles, shared, setShared, nextCommand, layout, layoutOptions, settings, window as appWindow } from "herdr";
 import * as fs from "fs/promises";
 import { ChatModel, clip } from "./core/model.js";
 import { toolLabel } from "./core/tools.js";
@@ -76,12 +76,19 @@ const column = (el) => {
   const w = columnWidth();
   return h_flex().w_full().justify_center().child(div().w_full().min_w(0).when(w != null, (d) => d.max_w(w)).child(el));
 };
-// A column narrower than the default: the composer's toolbar gives up some text to fit.
-const tightColumn = () => (columnWidth() ?? Infinity) < CHAT_WIDTHS[DEFAULT_WIDTH];
 // The space beside the column, the same above and below the messages.
 const SIDE = 16;
+// The column as drawn: the option's width, or the pane's when that is narrower.
+const shownColumn = (paneW) => Math.min(columnWidth() ?? Infinity, paneW ? paneW - 2 * SIDE : Infinity);
+// Narrower than the default: the composer's toolbar gives up some text to fit;
+// narrower still, the model name shortens more and the context ring loses its number.
+const tightColumn = (paneW) => shownColumn(paneW) < CHAT_WIDTHS[DEFAULT_WIDTH];
+const narrowColumn = (paneW) => shownColumn(paneW) < 500;
 // Pickers that open over the chat stay this wide at most, whatever the column.
 const POPUP_MAX = 640;
+// The mark on a picker's chosen row, at its right edge (a 12px slot either way,
+// so what's left of it stays put): with the ×, switches and slider there.
+const checkMark = (t, on) => div().flex_none().w(12).flex().justify_end().child(on ? svg(ICON("check")).size(12).text_color(t.accent) : div());
 const TYPEABLE = /^[a-z0-9 /._=:-]+$/;
 
 // A person's message as they typed it: no Markdown, line breaks kept.
@@ -347,7 +354,8 @@ export class ChatView {
   settlePending() {
     if (!this.pending.length) return;
     const known = (p) => this.sent.has(p) || isOurs(p);
-    const words = (text) => splitAttachments(String(text).replace(/\[Image #\d+\]/g, ""), known).text
+    // A shell line reads "!ls" as sent, "! ls" as Claude Code records it.
+    const words = (text) => splitAttachments(String(text).replace(/\[Image #\d+\]/g, "").replace(/^\s*!\s*/, "!"), known).text
       .split("\n").map((l) => l.trim()).filter((l) => l && !known(l.replace(/^"|"$/g, ""))).join("\n");
     const recent = this.model.items.filter((i) => i.role === "user").slice(-20).map((i) => words(i.text));
     const st = this.agent()?.status;
@@ -371,7 +379,7 @@ export class ChatView {
 
   resend(cx, p) {
     this.pending = this.pending.filter((x) => x !== p);
-    this.pending.push({ text: p.text, at: Date.now() });
+    this.pending.push({ text: p.text, at: Date.now(), queued: this.queues(p.text) });
     cx.notify();
     cx.spawn(async (cx) => {
       try { await sendText(this.terminal, p.text); }
@@ -401,8 +409,10 @@ export class ChatView {
   // once, then a fresh one when it comes.
   loadCat(kind, cwd) {
     const key = `${kind}|${cwd ?? ""}`;
-    if (this.catKey === key) return;
+    // A list without models is asked for again (catalog.js rebuilds it after 30 s).
+    if (this.catKey === key && (this.cat?.models?.length || Date.now() - (this.catAt ?? 0) < 30000)) return;
     this.catKey = key;
+    this.catAt = Date.now();
     // The reading loop redraws when catV moves.
     const take = (cat) => { if (this.catKey === key && cat) { this.cat = cat; this.catV = (this.catV ?? 0) + 1; } };
     loadCatalog(kind, cwd, take).then(take)
@@ -787,7 +797,7 @@ export class ChatView {
       : div().p(10).text_size(12).text_color(t.dim).child("No earlier conversations in this folder");
     return v_flex().id("rjc-hist").w(380).max_w(POPUP_MAX).rounded(10).border_1().border_color(t.border).bg(t.raised).p(4).gap(1)
       .on_mouse_down_out((_e, cx) => this.closePanel(cx))
-      .child(h_flex().px(6).pt(2).pb(4).items_center()
+      .child(h_flex().px(10).pt(2).pb(4).items_center()
         .child(div().flex_1().text_size(12).font_semibold().child("Conversations in this folder"))
         .child(div().id("rjc-hist-x").flex_none().cursor_pointer().text_color(t.dim).hover((s) => s.text_color(t.foreground))
           .on_click((_e, cx) => { this.panel = null; cx.notify(); }).child(svg(ICON("x")).size(12))))
@@ -892,7 +902,7 @@ export class ChatView {
     // only with its first message.
     const fresh = !files.length && /^\/(new|clear|reset|fresh)\s*$/.test(typed.trim());
     if (fresh) { this.model.reset(); this.pending = []; this.live = null; }
-    else this.pending.push({ text, at: Date.now() });
+    else this.pending.push({ text, at: Date.now(), queued: this.queues(text) });
     this.follow = true;
     cx.notify();
     cx.spawn(async (cx) => {
@@ -995,7 +1005,13 @@ export class ChatView {
   // Messages waiting for the agent's next step, sent now: the turn stops and
   // the agent takes them (see SEND_NOW). Its reply so far stays.
   canSendNow() {
-    return this.pending.some((p) => !p.lost) && this.agent()?.status === "working" && Boolean(SEND_NOW[this.kindNow()]);
+    return this.pending.some((p) => !p.lost && p.queued) && this.agent()?.status === "working" && Boolean(SEND_NOW[this.kindNow()]);
+  }
+
+  // A message sent now waits for the agent's next step: it is working. (Not a
+  // /command: Claude Code runs those at once, and records nothing.)
+  queues(text) {
+    return this.agent()?.status === "working" && !/^\//.test(String(text).trim());
   }
 
   sendNow(cx) {
@@ -1053,6 +1069,11 @@ export class ChatView {
     return v_flex()
       .id("rjc-root")
       .size_full()
+      // The pane's width (window px / zoom), so a narrow pane tightens the toolbar too.
+      .on_size_change((size, cx) => {
+        const w = Math.round(size.width / (Number(settings()?.zoom) || 1));
+        if (w !== this.paneW) { this.paneW = w; cx.notify(); }
+      })
       .bg(t.background)
       .text_color(t.foreground)
       .text_size(14)
@@ -1073,7 +1094,7 @@ export class ChatView {
               })
               .children(rows.map((r) => column(r))))
           .when(!this.follow, (el) => el.child(
-            div().id("rjc-jump").absolute().bottom(12).right(18).size(30).rounded(15).bg(t.raised).border_1().border_color(t.border)
+            div().id("rjc-jump").absolute().bottom(12).right(SIDE).size(30).rounded(15).bg(t.raised).border_1().border_color(t.border)
               .flex().items_center().justify_center().cursor_pointer().hover((s) => s.bg(t.hover))
               .on_click((_e, cx) => { this.follow = true; cx.notify(); })
               .child(svg(ICON("arrow-down")).size(14).text_color(t.muted)))))
@@ -1116,7 +1137,9 @@ export class ChatView {
       else if (turn.kind === "note") out.push(this.noteRow(t, turn.item));
       else out.push(this.assistantRow(t, turn));
     }
-    for (const [k, p] of this.pending.entries()) out.push(this.userRow(t, cx, `pending-${k}`, p.text, [], p, k === this.pending.length - 1));
+    // "Send now" goes under the last message that waits for the agent's next step.
+    const lastQueued = this.pending.findLast((p) => p.queued && !p.lost);
+    for (const [k, p] of this.pending.entries()) out.push(this.userRow(t, cx, `pending-${k}`, p.text, [], p, p === lastQueued));
     const live = this.liveText();
     if (live) out.push(this.liveRow(t, live, Boolean(this.live?.preview)));
     if (this.model.lastTurnMs && this.agent()?.status !== "working" && turns.at(-1)?.kind === "assistant")
@@ -1129,7 +1152,7 @@ export class ChatView {
   userRow(t, cx, id, text, images, sent, lastPending = false) {
     const pending = Boolean(sent);
     const lost = Boolean(sent?.lost);
-    const waiting = this.pending.filter((p) => !p.lost).length;
+    const waiting = this.pending.filter((p) => !p.lost && p.queued).length;
     const hovered = this.hover === id;
     // Files sent from here ride on the message's last lines: drawn, not spelled out.
     const split = splitAttachments(text, (p) => this.sent.has(p) || isOurs(p));
@@ -1158,9 +1181,7 @@ export class ChatView {
         .when(pending && !lost, (el) => el.child(this.sendingNow ? "Sending now…" : lastPending && this.canSendNow() ? (waiting > 1 ? "These wait for the agent's next step" : "Waits for the agent's next step") : "Sending…"))
         // The agent reads it at its next step; this stops the turn so it reads it now.
         .when(pending && !lost && lastPending && !this.sendingNow && this.canSendNow(), (el) => el.child(
-          div().id("rjc-send-now").px(7).h(18).flex().items_center().rounded(5).cursor_pointer().text_color(t.accent).font_medium()
-            .hover((s) => s.bg(t.hover)).tooltip("Stop the agent's turn so it reads this message now")
-            .on_click((_e, cx) => { cx.stop_propagation(); this.sendNow(cx); }).child(waiting > 1 ? "Send all now" : "Send now")))
+          this.rowLink(t, "rjc-send-now", waiting > 1 ? "Send all now" : "Send now", "Stop the agent's turn so it reads this message now", (cx) => this.sendNow(cx))))
         .when(!pending && hovered && this.canEdit(), (el) => el.child(this.editButton(t, id, body)))
         .when(!pending && hovered, (el) => el.child(this.copyButton(t, `cu-${id}`, text))));
   }
@@ -1193,7 +1214,7 @@ export class ChatView {
   }
 
   editButton(t, id, text) {
-    return h_flex().id(`eu-${id}`).gap(4).px(5).py(1).rounded(5).items_center().cursor_pointer().text_size(11.5)
+    return h_flex().id(`eu-${id}`).gap(4).px(5).h(18).rounded(5).items_center().cursor_pointer().text_size(11.5)
       .text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground))
       .tooltip("Edit and resend: the conversation goes back to before this message (files stay as they are)")
       .on_click((_e, cx) => { cx.stop_propagation(); this.startEdit(cx, id, text); })
@@ -1310,7 +1331,7 @@ export class ChatView {
 
   copyButton(t, id, text) {
     const done = this.copied === id;
-    return h_flex().id(id).gap(4).px(5).py(1).rounded(5).items_center().cursor_pointer().text_size(11.5)
+    return h_flex().id(id).gap(4).px(5).h(18).rounded(5).items_center().cursor_pointer().text_size(11.5)
       .text_color(done ? t.done : t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground))
       .on_click((_e, cx) => { cx.stop_propagation(); this.copy(cx, id, text); })
       .child(svg(ICON(done ? "check" : "copy")).size(12))
@@ -1386,7 +1407,7 @@ export class ChatView {
         .child(svg(ICON(open ? "chevron-down" : "chevron-right")).size(12))
         .child(svg(ICON("thinking")).size(12))
         .child("Thinking"))
-      .when(open, (el) => el.child(div().ml(18).pl(10).border_l_1().border_color(t.border).text_size(12.5).text_color(t.muted)
+      .when(open, (el) => el.child(div().ml(23).pl(12).border_l_1().border_color(t.border).text_size(12.5).text_color(t.muted)
         .child(TextView.markdown(`thmd-${it.id}`, it.text).selectable(true).raw_html(false))));
   }
 
@@ -1409,7 +1430,7 @@ export class ChatView {
         .when(Boolean(live) && !open, (el) => el
           .child(svg(ICON("spinner")).size(12).flex_none().text_color(t.working).spin(900))
           .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(`${toolLabel(live.tool.name)} ${live.tool.summary}`))))
-      .when(open, (el) => el.child(v_flex().ml(18).gap(2).children(tools.map((x) => this.toolRow(t, x)))));
+      .when(open, (el) => el.child(v_flex().ml(14).gap(2).children(tools.map((x) => this.toolRow(t, x)))));
   }
 
   toolRow(t, it) {
@@ -1516,8 +1537,8 @@ export class ChatView {
         const icon = x.status === "done" ? "circle-check" : x.status === "active" ? "circle-dot" : x.status === "cancelled" ? "x" : "circle";
         const color = x.status === "done" ? t.done : x.status === "active" ? t.accent : t.dim;
         const text = x.status === "active" && x.active ? x.active : x.text;
-        return h_flex().id(`${id}-${i}`).gap(8).items_start().text_size(12.5)
-          .child(div().flex_none().pt(2).child(svg(ICON(icon)).size(13).text_color(color)))
+        return h_flex().id(`${id}-${i}`).gap(6).items_start().text_size(12.5)
+          .child(div().flex_none().pt(2).child(svg(ICON(icon)).size(12).text_color(color)))
           .child(div().flex_1().min_w(0)
             .text_color(x.status === "active" ? t.foreground : x.status === "todo" ? t.muted : t.dim)
             .when(x.status === "active", (el) => el.font_medium())
@@ -1534,9 +1555,9 @@ export class ChatView {
     const active = plan.items.find((x) => x.status === "active");
     const open = !this.open.has("plan-closed");
     return v_flex().id("rjc-plan").w_full().rounded(10).border_1().border_color(t.border).bg(t.raised).px(10).py(7).gap(6)
-      .child(h_flex().id("rjc-plan-h").gap(7).items_center().cursor_pointer().text_size(12.5)
+      .child(h_flex().id("rjc-plan-h").gap(6).items_center().cursor_pointer().text_size(12.5)
         .on_click((_e, cx) => this.toggle(cx, "plan-closed"))
-        .child(svg(ICON("list")).size(13).flex_none().text_color(t.muted))
+        .child(svg(ICON("list")).size(12).flex_none().text_color(t.muted))
         .child(div().flex_none().font_semibold().child("Tasks"))
         .child(div().flex_none().text_color(t.dim).child(`${done}/${plan.items.length}`))
         .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(!open && active ? active.active ?? active.text : ""))
@@ -1573,7 +1594,7 @@ export class ChatView {
       return `${q?.header ?? m[1]}: ${m[2]}`;
     });
     const answer = !tool.done ? "" : pairs.length ? pairs.join("  ·  ") : out.replace(/^The user answered[^:]*:\s*/i, "").trim();
-    return v_flex().w_full().gap(2).text_size(12.5)
+    return v_flex().w_full().pl(18).gap(2).text_size(12.5)
       .child(h_flex().gap(6).items_center().text_color(t.muted)
         .child(svg(ICON("question")).size(12).flex_none())
         .child(div().flex_1().min_w(0).truncate().child(asked))
@@ -1621,7 +1642,7 @@ export class ChatView {
       .children(live.slice(-5).map((i) => {
         const inp = i.tool.input && typeof i.tool.input === "object" ? i.tool.input : {};
         const since = i.ts ? elapsed(Date.now() - i.ts) : "";
-        return h_flex().id(`rjc-ra-${i.id}`).gap(8).items_center().text_size(12.5)
+        return h_flex().id(`rjc-ra-${i.id}`).gap(6).items_center().text_size(12.5)
           .child(svg(ICON("spinner")).size(12).flex_none().text_color(t.working).spin(900))
           .child(div().flex_1().min_w(0).truncate().child(String(inp.description ?? i.tool.summary ?? "Subagent")))
           .when(Boolean(inp.subagent_type), (el) => el.child(div().flex_none().text_size(11.5).text_color(t.dim).child(String(inp.subagent_type))))
@@ -1649,11 +1670,11 @@ export class ChatView {
     if (!c) return null;
     const pct = Math.round(c.pct);
     const color = pct >= 90 ? t.ansi1 : pct >= 75 ? t.blocked : t.muted;
-    return h_flex().id("rjc-ctx").flex_none().h(26).px(5).gap(5).items_center().rounded(7).text_size(11.5).text_color(t.dim)
+    return h_flex().id("rjc-ctx").flex_none().h(28).px(5).gap(5).items_center().rounded(7).text_size(11.5).text_color(t.dim)
       .hover((s) => s.bg(t.hover))
       .tooltip(`Context ${pct}% full${c.tip ? ` · ${c.tip}` : ""}`)
       .child(svg(ICON(`ring/${Math.max(0, Math.min(20, Math.round(pct / 5)))}`)).size(14).text_color(color))
-      .child(div().text_color(pct >= 75 ? color : t.dim).child(`${pct}%`));
+      .when(!narrowColumn(this.paneW), (el) => el.child(div().text_color(pct >= 75 ? color : t.dim).child(`${pct}%`)));
   }
 
   // The line between the messages and the composer: an error, the agent gone,
@@ -1671,7 +1692,7 @@ export class ChatView {
   }
 
   statusLine(t, ag) {
-    if (this.stuck()) return h_flex().py(6).gap(8).items_center().text_size(12).text_color(t.ansi1)
+    if (this.stuck()) return h_flex().py(6).gap(6).items_center().text_size(12).text_color(t.ansi1)
       .child(svg(ICON("alert")).size(12).flex_none())
       .child(div().flex_1().min_w(0).child("Herdr stopped answering this chat, so it can't update. Restarting Herdr fixes it; your terminals keep running."))
       .child(this.smallButton(t, "rjc-restart", "Restart Herdr", () => run("app.restart", {}), true));
@@ -1681,8 +1702,8 @@ export class ChatView {
     if (ag.status === "working") {
       const since = ag.since ? elapsed(Date.now() - ag.since) : "";
       const act = this.live?.activity;
-      return h_flex().py(6).gap(8).items_center().text_size(12.5).text_color(t.muted)
-        .child(svg(ICON("spinner")).size(13).text_color(t.working).spin(900))
+      return h_flex().py(6).gap(6).items_center().text_size(12.5).text_color(t.muted)
+        .child(svg(ICON("spinner")).size(12).text_color(t.working).spin(900))
         .child(div().flex_none().text_color(t.foreground).child(act?.word ?? "Working"))
         .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(act?.detail ? act.detail : since));
     }
@@ -1777,7 +1798,7 @@ export class ChatView {
         .child(one ? "A question for you" : `${ask.qs.length} questions for you`))
       .child(div().id("rjc-ask-qs").w_full().max_h(300).overflow_y_scrollbar()
         .child(v_flex().w_full().flex_none().px(12).pb(4).children(ask.qs.map((q, qi) => this.askQuestion(t, a, q, qi, one)))))
-      .child(h_flex().px(10).py(6).gap(6).items_center().border_t_1().border_color(t.border)
+      .child(h_flex().px(12).py(6).gap(6).items_center().border_t_1().border_color(t.border)
         .child(div().id("rjc-ask-term").px(8).py(4).rounded(7).cursor_pointer().text_size(12).text_color(t.dim)
           .hover((s) => s.bg(t.hover).text_color(t.foreground))
           .on_click((_e, cx) => { cx.stop_propagation(); this.showTerminal(); }).child("Open terminal"))
@@ -1836,11 +1857,20 @@ export class ChatView {
       .when(Boolean(p.question), (el) => el.child(div().text_size(13)
         .child(TextView.markdown("rjc-q", p.raw ? fence(p.question) : plain(p.question)).selectable(true).raw_html(false))))
       .child(h_flex().gap(6).flex_wrap()
-        .children(p.options.map((o) => div().id(`opt-${o.key}`).px(10).py(5).rounded(8).cursor_pointer().text_size(12.5)
-          .bg(o.key === "1" ? t.solid : t.raised).text_color(o.key === "1" ? t.solid_foreground : t.foreground)
-          .border_1().border_color(t.border).hover((s) => s.opacity(0.85))
-          .on_click((_e, cx) => this.keys(cx, o.key))
-          .child(o.label)))
+        .children(p.options.map((o) => {
+          // The first of a numbered menu, else the one its cursor is on (Enter's).
+          const main = p.cursor ? o.key === p.selected : o.key === "1";
+          return div().id(`opt-${o.key}`).px(10).py(5).rounded(8).cursor_pointer().text_size(12.5)
+            .bg(main ? t.solid : t.raised).text_color(main ? t.solid_foreground : t.foreground)
+            .border_1().border_color(t.border).hover((s) => s.opacity(0.85))
+            .on_click((_e, cx) => this.keys(cx, ...(o.keys ?? [o.key])))
+            .child(o.label);
+        }))
+        // A screen with no menu read off it: the keys to answer it anyway.
+        .when(Boolean(p.raw), (el) => el.children([["up", "↑", "Move up"], ["down", "↓", "Move down"], ["enter", "Enter", "Confirm what's highlighted"]]
+          .map(([k, label, tip]) => div().id(`opt-k-${k}`).px(10).py(5).rounded(8).cursor_pointer().text_size(12.5)
+            .bg(t.raised).border_1().border_color(t.border).hover((s) => s.opacity(0.85)).tooltip(tip)
+            .on_click((_e, cx) => this.keys(cx, k)).child(label))))
         .child(div().id("opt-esc").px(10).py(5).rounded(8).cursor_pointer().text_size(12.5).text_color(t.muted)
           .hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.keys(cx, "esc")).child("Esc"))
         .child(div().id("opt-term").px(10).py(5).rounded(8).cursor_pointer().text_size(12.5).text_color(t.muted)
@@ -1880,7 +1910,7 @@ export class ChatView {
           .on_action("aui_menu_down", (_e, cx) => this.menuKey(cx, "down"))
           .on_action("aui_menu_tab", (_e, cx) => this.menuKey(cx, "tab"))
           .on_action("aui_menu_escape", (_e, cx) => this.menuKey(cx, "escape"))
-          .when(Boolean(this.editing), (el) => el.child(h_flex().px(12).pt(9).gap(7).items_center().text_size(12).text_color(t.muted)
+          .when(Boolean(this.editing), (el) => el.child(h_flex().px(14).pt(9).gap(7).items_center().text_size(12).text_color(t.muted)
             .child(svg(ICON("rewind")).size(12).text_color(t.accent))
             .child(div().flex_1().min_w(0).truncate().child("Editing an earlier message: the conversation goes back to before it"))
             .child(div().id("rjc-edit-x").flex_none().px(6).py(2).rounded(5).cursor_pointer().text_color(t.dim)
@@ -1889,7 +1919,8 @@ export class ChatView {
               .child("Cancel"))))
           .when(this.attach.length > 0, (el) => el.child(this.attachStrip(t)))
           .child(div().px(14).pt(11).pb(4).child(Textarea.new(this.input).w_full().text_size(14)))
-          .child(h_flex().px(8).pb(8).pt(2).gap(4).items_center()
+          // Too narrow a pane for one row: the buttons wrap rather than spill out of the box.
+          .child(h_flex().px(8).pb(8).pt(2).gap(4).flex_wrap().items_center()
             .children(this.leftTools(t, cur, working))
             .child(div().flex_1())
             .children(this.rightTools(t, cur, working))
@@ -1908,7 +1939,7 @@ export class ChatView {
       .tooltip("Remove")
       .on_click((_e, cx) => { cx.stop_propagation(); this.attach.splice(i, 1); cx.notify(); })
       .child(svg(ICON("x")).size(10));
-    return h_flex().px(12).pt(10).gap(6).flex_wrap().items_center()
+    return h_flex().px(14).pt(10).gap(6).flex_wrap().items_center()
       .children(this.attach.map((a, i) => a.image
         ? div().id(`rjc-att-${i}`).relative().size(58).rounded(8).overflow_hidden().border_1().border_color(t.border).bg(t.background)
           .flex().items_center().justify_center().tooltip(a.path)
@@ -1966,13 +1997,13 @@ export class ChatView {
     const name = [cur.label ?? (this.cat ? "Model" : "Model…"), cur.effort ? cap(cur.effort) : null].filter(Boolean).join(" ")
       + (cur.ultracode ? " · Ultracode" : "");
     const busy = this.sending.has("model") || this.sending.has("effort");
-    const modelBtn = h_flex().id("rjc-model").flex_none().h(26).px(9).gap(5).items_center().rounded(7).text_size(12.5)
+    const modelBtn = h_flex().id("rjc-model").flex_none().h(28).px(9).gap(5).items_center().rounded(7).text_size(12.5)
       .bg(this.panel === "model" ? t.selected : t.raised).text_color(t.foreground)
       .when(can && models.length > 0, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover))
         .on_click((_e, cx) => { cx.stop_propagation(); this.openPanel(cx, "model"); }))
       .tooltip(wait ?? (models.length ? "Model and effort" : "Loading the models…"))
       .when(busy, (el) => el.child(svg(ICON("spinner")).size(11).spin(900)))
-      .child(div().truncate().max_w(tightColumn() ? 130 : 240).child(name));
+      .child(div().truncate().max_w(narrowColumn(this.paneW) ? 90 : tightColumn(this.paneW) ? 130 : 240).child(name));
     // The picker floats over the chat, its corner on the button.
     out.push(this.floating("rjc-model-pop", modelBtn, "bottom_left", this.panel === "model" ? () => this.modelPanel(t, cur) : null));
     for (const tg of this.toggles(cur).filter((x) => !x.panel)) {
@@ -1995,8 +2026,8 @@ export class ChatView {
     // Codex: the mode, then the permissions preset when it isn't the usual one.
     const perm = kind === "codex" ? PERMS.find((p) => p.id === cur.perm) : null;
     if (perm && perm.id !== "ask") label = cur.mode === "default" ? perm.label : `${label} · ${perm.label}`;
-    const tight = tightColumn();
-    const btn = h_flex().id("rjc-mode").flex_none().h(26).px(8).gap(5).items_center().rounded(7).text_size(12.5).text_color(t.muted)
+    const tight = tightColumn(this.paneW);
+    const btn = h_flex().id("rjc-mode").flex_none().h(28).px(8).gap(5).items_center().rounded(7).text_size(12.5).text_color(t.muted)
       .when(modes.length > 0, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
         .on_click((_e, cx) => { cx.stop_propagation(); this.openPanel(cx, "mode"); }))
       .when(modes.length > 0, (el) => el.tooltip(`${tight ? label + " · " : ""}${CYCLE[kind] ?? "Mode"}${kind === "codex" ? ", permissions and goal" : kind === "omp" ? " and goal" : ""}: choose`))
@@ -2016,7 +2047,7 @@ export class ChatView {
   goalChip(t, g) {
     const paused = g.state === "paused";
     const done = /achieved|complete/.test(g.state);
-    return h_flex().id("rjc-goal").px(4).gap(6).items_center().text_size(11.5).text_color(t.dim)
+    return h_flex().id("rjc-goal").gap(6).items_center().text_size(11.5).text_color(t.dim)
       .child(svg(ICON(done ? "circle-check" : "target")).size(12).flex_none().text_color(paused ? t.dim : t.done))
       .child(div().flex_none().text_color(paused ? t.dim : t.foreground).child(done ? "Goal achieved:" : paused ? "Goal paused:" : "Goal:"))
       .child(div().flex_1().min_w(0).truncate().child(g.text))
@@ -2025,7 +2056,7 @@ export class ChatView {
 
   // Claude Code's status line (a goal, a plugin's state) as it shows it.
   statusLines(t, lines) {
-    return h_flex().px(4).gap(10).flex_wrap().text_size(11.5).text_color(t.dim)
+    return h_flex().gap(10).flex_wrap().text_size(11.5).text_color(t.dim)
       .children(lines.slice(0, 4).map((l, i) => {
         const goal = /goal/i.test(l);
         const off = /:\s*off\b/i.test(l);
@@ -2074,13 +2105,13 @@ export class ChatView {
       rows.push(h_flex().id(`rjc-m-${m.id}`).px(10).py(3).gap(8).items_center().cursor_pointer().rounded(6)
         .when(at, (el) => el.bg(t.selected)).hover((s) => s.bg(t.hover))
         .on_click((_e, cx) => this.pickModel(cx, m))
-        .child(div().flex_none().w(14).child(at ? svg(ICON("check")).size(12).text_color(t.accent) : div()))
         .child(div().flex_1().min_w(0).truncate().text_size(12.5).child(m.label))
-        .when(m.label !== m.id, (el) => el.child(div().flex_none().max_w(200).truncate().text_size(11).text_color(t.dim).child(m.id))));
+        .when(m.label !== m.id, (el) => el.child(div().flex_none().max_w(200).truncate().text_size(11).text_color(t.dim).child(m.id)))
+        .child(checkMark(t, at)));
     }
     return v_flex().id("rjc-models").min_w(300).max_w(POPUP_MAX).rounded(10).border_1().border_color(t.border).bg(t.raised).p(4).gap(2)
       .on_mouse_down_out((_e, cx) => this.closePanel(cx))
-      .child(h_flex().px(6).pt(2).pb(4).gap(8).items_center()
+      .child(h_flex().px(10).pt(2).pb(4).gap(8).items_center()
         .child(div().flex_none().text_size(12).font_semibold().child("Model and effort"))
         .when(all.length > 10, (el) => el.child(div().flex_1().child(Input.new(this.filter))))
         .when(all.length <= 10, (el) => el.child(div().flex_1()))
@@ -2138,7 +2169,7 @@ export class ChatView {
     const wide = cur.kind === "codex" || cur.kind === "omp";
     return v_flex().id("rjc-modes").min_w(wide ? 300 : 180).max_w(wide ? 340 : 300).rounded(10).border_1().border_color(t.border).bg(t.raised).p(4).gap(1)
       .on_mouse_down_out((_e, cx) => this.closePanel(cx))
-      .child(h_flex().px(6).pt(2).pb(4).items_center()
+      .child(h_flex().px(10).pt(2).pb(4).items_center()
         .child(div().flex_1().text_size(12).font_semibold().child(CYCLE[cur.kind] ?? "Mode"))
         .child(div().id("rjc-modes-x").flex_none().cursor_pointer().text_color(t.dim).hover((s) => s.text_color(t.foreground))
           .on_click((_e, cx) => { this.panel = null; cx.notify(); }).child(svg(ICON("x")).size(12))))
@@ -2150,16 +2181,16 @@ export class ChatView {
           .when(off, (el) => el.opacity(0.5).tooltip("This terminal didn't reach it last time (not allowed?)"))
           .when(Boolean(m.tip) && !off, (el) => el.tooltip(m.tip))
           .on_click((_e, cx) => this.setMode(cx, m.id))
-          .child(div().flex_none().w(14).child(at ? svg(ICON("check")).size(12).text_color(t.accent) : div()))
-          .child(div().flex_1().text_size(12.5).child(m.label));
+          .child(div().flex_1().text_size(12.5).child(m.label))
+          .child(checkMark(t, at));
       }))
       .when(cur.kind === "codex", (el) => el.child(this.panelHead(t, "Permissions")).children(PERMS.map((p) => {
         const at = p.id === cur.perm;
         return h_flex().id(`rjc-perm-${p.id}`).px(10).h(28).gap(8).items_center().rounded(6).cursor_pointer()
           .when(at, (el) => el.bg(t.selected)).hover((s) => s.bg(t.hover)).tooltip(p.tip)
           .on_click((_e, cx) => this.setPerm(cx, p.id))
-          .child(div().flex_none().w(14).child(at ? svg(ICON("check")).size(12).text_color(t.accent) : div()))
-          .child(div().flex_1().text_size(12.5).child(p.label));
+          .child(div().flex_1().text_size(12.5).child(p.label))
+          .child(checkMark(t, at));
       })))
       .when(cur.kind === "codex" || cur.kind === "omp", (el) => el.child(this.panelHead(t, "Goal")).child(this.goalRow(t, cur)))
       .when(cur.kind === "omp", (el) => el.child(this.panelHead(t, "Loop")).child(this.loopRow(t, cur)));
@@ -2168,11 +2199,11 @@ export class ChatView {
   // Repeat a prompt (omp's /loop), or stop the loop that runs.
   loopRow(t, cur) {
     const ready = Boolean(this.loopP.value().trim());
-    if (cur.loop) return h_flex().px(8).pb(4).gap(8).items_center().text_size(12.5)
+    if (cur.loop) return h_flex().px(10).pb(4).gap(8).items_center().text_size(12.5)
       .child(svg(ICON("loop")).size(12).flex_none().text_color(t.done))
       .child(div().flex_1().min_w(0).truncate().child(cap(cur.loop)))
       .child(this.smallButton(t, "rjc-loop-stop", "Stop", (cx) => this.stopLoop(cx)));
-    return h_flex().px(8).pb(4).gap(6).items_center()
+    return h_flex().px(10).pb(4).gap(6).items_center()
       .child(div().w(64).flex_none().text_size(12.5).tooltip("How many times, or for how long (10m, 1h); empty: until you stop it").child(Input.new(this.loopN)))
       .child(div().flex_1().min_w(0).text_size(12.5).child(Input.new(this.loopP)))
       .child(this.smallButton(t, "rjc-loop-go", "Start", (cx) => this.startLoop(cx), ready));
@@ -2191,7 +2222,7 @@ export class ChatView {
   }
 
   loopChip(t, loop) {
-    return h_flex().id("rjc-loopchip").px(4).gap(6).items_center().text_size(11.5).text_color(t.dim)
+    return h_flex().id("rjc-loopchip").gap(6).items_center().text_size(11.5).text_color(t.dim)
       .child(svg(ICON("loop")).size(12).flex_none().text_color(t.done))
       .child(div().flex_none().text_color(t.foreground).child("Loop:"))
       .child(div().flex_1().min_w(0).truncate().child(loop))
@@ -2201,7 +2232,7 @@ export class ChatView {
   }
 
   panelHead(t, text) {
-    return div().mt(4).pt(6).px(6).pb(2).border_t_1().border_color(t.border).text_size(11).font_semibold().text_color(t.dim).child(text);
+    return div().mt(4).pt(6).px(10).pb(2).border_t_1().border_color(t.border).text_size(11).font_semibold().text_color(t.dim).child(text);
   }
 
   // Set a goal; pause, resume or clear the one there is (Codex).
@@ -2211,7 +2242,7 @@ export class ChatView {
     const btn = (id, label, click, primary = false) => div().id(id).flex_none().px(9).h(24).flex().items_center().rounded(6).cursor_pointer().text_size(12)
       .bg(primary ? t.accent : t.surface).text_color(primary ? t.solid_foreground : t.muted)
       .hover((s) => s.opacity(0.85)).on_click((_e, cx) => { cx.stop_propagation(); click(cx); }).child(label);
-    return v_flex().px(8).pb(4).gap(6)
+    return v_flex().px(10).pb(4).gap(6)
       .when(Boolean(g), (el) => el.child(h_flex().gap(8).items_center().text_size(12.5)
         .child(svg(ICON("target")).size(12).flex_none().text_color(g.state === "paused" ? t.dim : t.done))
         .child(div().flex_1().min_w(0).truncate().child(g.text ?? "Goal"))

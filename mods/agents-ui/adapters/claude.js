@@ -13,7 +13,11 @@ const tag = (text, name) => {
 };
 // A value as it reads inside a JSON string (C:\\Users on Windows), for grep -F over JSONL.
 const jsonText = (s) => JSON.stringify(String(s ?? "")).slice(1, -1);
-const stripReminders = (t) => t.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, "").trim();
+const stripReminders = (t) => t.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, "")
+  .replace(/<(ide_[a-z_]+)>[\s\S]*?<\/\1>/g, "").trim(); // and the VS Code extension's <ide_opened_file>…
+// A paste of 800 characters or more (`hc send` pastes, so a long message
+// from the chat too) is recorded wrapped: <pasted_content id="e548">\n…\n</pasted_content id="e548">.
+const unpaste = (t) => t.replace(/<pasted_content id="[^"]*">\n?([\s\S]*?)\n?<\/pasted_content id="[^"]*">/g, "$1");
 
 function resultText(content) {
   if (typeof content === "string") return content;
@@ -22,6 +26,7 @@ function resultText(content) {
 }
 
 function userString(model, text, ts) {
+  text = unpaste(text);
   const cmd = tag(text, "command-name");
   if (cmd) {
     const args = tag(text, "command-args");
@@ -89,8 +94,9 @@ export const claude = {
   // Records chain by parentUuid. A rewind (/rewind, Esc Esc) sends the next
   // prompt from an earlier record: the branch after it is dropped from view.
   // (Only a prompt can fork: parallel tool results each name their own call.)
+  // Attachments chain too, so a message queued in a dropped branch goes with it.
   apply(model, d, state = {}) {
-    if (!d || typeof d !== "object" || d.isSidechain || !d.uuid || !/^(user|assistant|system)$/.test(d.type)) return this.record(model, d);
+    if (!d || typeof d !== "object" || d.isSidechain || !d.uuid || !/^(user|assistant|system|attachment)$/.test(d.type)) return this.record(model, d);
     state.order ??= [];
     state.at ??= {};
     state.made ??= {};
@@ -122,7 +128,10 @@ export const claude = {
     // Sent while it was working: Claude reads it at its next step.
     if (d.type === "attachment") {
       const a = d.attachment;
-      if (a?.type === "queued_command" && typeof a.prompt === "string") userString(model, a.commandMode === "bash" ? `<bash-input>${a.prompt}</bash-input>` : a.prompt, ts);
+      if (a?.type !== "queued_command") return;
+      if (typeof a.prompt === "string") return userString(model, a.commandMode === "bash" ? `<bash-input>${a.prompt}</bash-input>` : a.prompt, ts);
+      // Content blocks (text, images), as the VS Code extension queues them.
+      if (Array.isArray(a.prompt)) return this.record(model, { type: "user", timestamp: d.timestamp, message: { role: "user", content: a.prompt } });
       return;
     }
 
@@ -151,7 +160,7 @@ export const claude = {
       const text = texts.join("\n");
       if (text || images) {
         if (/^\[Request interrupted by user/.test(text)) return model.note("Interrupted", { ts, tone: "warn" });
-        const clean = stripReminders(text);
+        const clean = stripReminders(unpaste(text));
         if (clean || images) model.user(clean, { ts, images: pics });
       }
       return;
